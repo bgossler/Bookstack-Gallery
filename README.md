@@ -2,7 +2,7 @@
 
 Browse photographs, uploaded videos and video links in BookStack. The gallery uses the existing login and roles, credits the uploader and lets publishers review submissions before they go public.
 
-**[Download v0.6.0](https://github.com/bgossler/Bookstack-Gallery/blob/main/dist/media-gallery.zip?raw=true)** · [Installation guide](module/readme.md) · [Performance report](dist/media-gallery-refactor-report.md)
+**[Download v0.6.0](https://github.com/bgossler/Bookstack-Gallery/blob/main/dist/media-gallery.zip?raw=true)** · [Installation guide](module/readme.md)
 
 ## Install
 
@@ -16,7 +16,7 @@ The [module directory](module/) contains all runtime files and the installation 
 ./tools/package-release.ps1
 ```
 
-The build checks the manifest and guide versions, packages only the listed files and prints the SHA-256 digest of `dist/media-gallery.zip`. The [performance report](dist/media-gallery-refactor-report.md) records the digest of the published build.
+The build checks the manifest and guide versions, packages only the listed files and prints the SHA-256 digest of `dist/media-gallery.zip`.
 
 ## Test locally
 

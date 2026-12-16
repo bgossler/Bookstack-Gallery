@@ -14,4 +14,3 @@ node_modules/
 Thumbs.db
 /dist/*
 !/dist/media-gallery.zip
-!/dist/media-gallery-refactor-report.md
