@@ -1,0 +1,17 @@
+.env
+.env.*
+*.private
+*.key
+*.pem
+*.sqlite*
+*.log
+blobs/
+vendor/
+node_modules/
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+/dist/*
+!/dist/media-gallery.zip
+!/dist/media-gallery-refactor-report.md
