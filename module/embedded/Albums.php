@@ -251,9 +251,10 @@ trait Albums
     {
         $published = $status === 'published';
         return $this->run('INSERT INTO item_placements
-            (item_id, album_id, visibility_mode, visibility, status, is_primary, reviewer_id, reviewed_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(item_id, album_id) DO NOTHING',
+            (item_id, album_id, visibility_mode, visibility, status, is_primary, submitter_id, reviewer_id, reviewed_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(item_id, album_id) DO NOTHING',
             [$id, $album['id'], $mode, $visibility, $status, (int) $primary,
+                $visibility === 'public' ? $this->actor['id'] : null,
                 $published ? $this->actor['id'] : null, $published ? $this->now() : null])->rowCount() > 0;
     }
 }

@@ -6,12 +6,13 @@ $root = Split-Path -Parent $PSScriptRoot
 $module = Join-Path $root 'module'
 $utf8 = [Text.UTF8Encoding]::new($false, $true)
 $files = @(
-    'bookstack-module.json', 'functions.php', 'Gallery.php',
+    'bookstack-module.json', 'functions.php', 'Gallery.php', 'Settings.php',
     'views/media-gallery.blade.php', 'views/media-gallery-settings.blade.php',
     'views/settings/parts/navbar.blade.php', 'views/layouts/parts/header-links-start.blade.php',
     'assets/gallery.js', 'assets/gallery.css', 'embedded/Engine.php', 'embedded/schema.sql',
     'embedded/Albums.php', 'embedded/AlbumBin.php', 'embedded/Lifecycle.php',
     'embedded/Media.php', 'embedded/Video.php', 'embedded/Tags.php', 'embedded/Items.php',
+    'embedded/Activity.php', 'embedded/Resources.php',
     'readme.md'
 )
 

@@ -90,8 +90,8 @@ function exercise(string $engine, string $root): void
     $scope = ['album' => $album['id']];
     $path = "$root/screen.png";
     $png = screenshot($path);
-    $prefix = "$root/blobs/" . hash_file('sha256', $path);
     $id = $admin->upload($scope + ['title' => 'Landscape', 'visibility' => 'public'], $path)['item']['id'];
+    $prefix = "$root/blobs/" . $db->query('SELECT digest FROM items')->fetchColumn();
     $ext = function_exists('imagewebp') ? 'webp' : 'png';
     [$headers, $bytes] = $admin->serveMedia($id, 'thumb', $scope, null, false);
     check($headers['Content-Type'] === "image/$ext" && str_ends_with($headers['Content-Disposition'], ".$ext\""),
@@ -103,8 +103,9 @@ function exercise(string $engine, string $root): void
         'Unexpected thumbnail size or duplicate file');
     printf("Screenshot thumbnail: PNG %d bytes, selected %s %d bytes\n", strlen($png), $ext, strlen($bytes));
     [$download, $original] = $admin->serveMedia($id, 'image', $scope, null, true);
-    check($original === file_get_contents($path) && str_starts_with($download['Content-Disposition'], 'attachment'),
-        'Original download changed');
+    check($original === file_get_contents("$prefix.original")
+        && getimagesizefromstring($original)[0] === 1280 && str_starts_with($download['Content-Disposition'], 'attachment'),
+        'Expected the full-size re-encoded download');
 
     // A public placement may be viewed directly without revealing its private album.
     expectDenied(fn () => $guest->serveMedia($id, 'thumb', $scope, null, false), 404);
@@ -168,4 +169,4 @@ try {
     }
     rmdir($root);
 }
-echo "PASS thumbnail selection, legacy PNG, video poster, original download, access and shared blob expiry\n";
+echo "PASS thumbnail selection, legacy PNG, video poster, sanitized download, access and shared blob expiry\n";

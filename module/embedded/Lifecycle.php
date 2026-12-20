@@ -200,6 +200,7 @@ trait Lifecycle
         foreach ($due as $row) {
             $this->run('DELETE FROM item_placements WHERE item_id = ?', [$row['id']]);
             $this->run('DELETE FROM items WHERE id = ?', [$row['id']]);
+            $this->audit('Automatic expiry', $row['id'], ($row['kind'] ?? 'image') . ' · Media permanently deleted', true);
             if ($row['kind'] !== 'link') {
                 $this->run('INSERT OR IGNORE INTO media_blob_cleanup(digest) VALUES (?)', [$row['digest']]);
             }
@@ -212,7 +213,7 @@ trait Lifecycle
         foreach ($this->all('SELECT digest FROM media_blob_cleanup LIMIT 100') as $row) {
             $digest = $row['digest'];
             if (!$this->one('SELECT 1 FROM items WHERE digest = ? LIMIT 1', [$digest])) {
-                foreach (['original', 'thumb.png', 'thumb.webp', 'preview.mp4'] as $suffix) {
+                foreach (['original', 'thumb.png', 'thumb.webp', 'preview.mp4', 'raw'] as $suffix) {
                     $path = $this->blobPath($digest, $suffix);
                     if ((file_exists($path) || is_link($path)) && !@unlink($path)) {
                         error_log('Unable to remove expired gallery files');

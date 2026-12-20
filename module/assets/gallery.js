@@ -89,7 +89,11 @@
         }
         const response = await fetch(base + path, request);
         const data = await response.json().catch(() => null);
-        if (!response.ok || !data) throw new Error(data?.error || `Request failed (${response.status}). Please try again.`);
+        if (!response.ok || !data) {
+            const error = new Error(data?.error || `Request failed (${response.status}). Please try again.`);
+            error.status = response.status;
+            throw error;
+        }
         return data;
     }
 
@@ -97,6 +101,9 @@
     const isVideo = item => item.kind === 'video' || item.kind === 'link';
     const mediaName = item => isVideo(item) ? 'video' : 'photo';
     const providerName = item => providers[item.provider] || 'video provider';
+    const allowedProviders = actor.video_providers ?? [];
+    const approvalHelp = !actor.publish ? 'Public submissions require approval.'
+        : actor.independent_approval ? 'Public submissions need another publisher’s approval.' : null;
     const fileUrl = (item, kind, download = false) => {
         const params = new URLSearchParams();
         if (item.album) params.set('album', item.album);
@@ -725,9 +732,10 @@
 
     function thumbnail(item, loading = 'lazy') {
         const frame = el('span', { class: 'ig-thumbnail' });
-        const youtubeThumb = httpsUrl(item.thumbnail_url);
+        const youtubeThumb = actor.external_thumbnails && (!item.provider || item.provider === 'youtube') && allowedProviders.includes('youtube')
+            ? httpsUrl(item.thumbnail_url) : null;
         const src = item.kind !== 'link' ? fileUrl(item, 'thumb') :
-            ['i.ytimg.com', 'img.youtube.com'].includes(youtubeThumb?.hostname) ? youtubeThumb.href : null;
+            ['i.ytimg.com', 'img.youtube.com'].includes(youtubeThumb?.host) ? youtubeThumb.href : null;
         const placeholder = () => el('span', { class: 'ig-media-placeholder' }, icon(isVideo(item) ? 'video' : 'image'));
         if (src) {
             const image = el('img', { alt: '', src, loading, decoding: 'async', referrerpolicy: item.kind === 'link' ? 'no-referrer' : null });
@@ -1118,14 +1126,23 @@
             }
             const provider = providerName(item);
             const watch = httpsUrl(item.url);
-            const embed = httpsUrl(item.embed_url);
-            const embedded = embed && ((item.provider === 'youtube' && ['www.youtube.com', 'www.youtube-nocookie.com'].includes(embed.hostname)) ||
-                (item.provider === 'vimeo' && embed.hostname === 'player.vimeo.com'));
+            const embed = actor.external_players && allowedProviders.includes(item.provider) ? httpsUrl(item.embed_url) : null;
+            const embedded = embed && (
+                (item.provider === 'youtube' && ['www.youtube.com', 'www.youtube-nocookie.com'].includes(embed.host)
+                    && /^\/embed\/[a-zA-Z0-9_-]{11}$/.test(embed.pathname) && !embed.search) ||
+                (item.provider === 'vimeo' && embed.host === 'player.vimeo.com' && /^\/video\/\d+$/.test(embed.pathname)
+                    && (!embed.search || /^\?h=[a-fA-F0-9]{10}$/.test(embed.search))));
             playerHost.classList.add('ig-player-linked');
-            if (embedded) playerHost.append(el('iframe', { src: embed.href, title: `${titleFor(item)} on ${provider}`,
-                allow: 'autoplay; encrypted-media; picture-in-picture; fullscreen', allowfullscreen: true,
-                sandbox: 'allow-scripts allow-same-origin allow-presentation', referrerpolicy: 'strict-origin-when-cross-origin' }));
-            else playerHost.append(el('div', { class: 'ig-player-placeholder' }, icon('video'), el('p', {}, `This video plays on ${provider}.`)));
+            const placeholder = el('div', { class: 'ig-player-placeholder' }, icon('video'),
+                el('p', {}, embedded ? `Loading the player shares your IP address with ${provider}.` : `This video plays on ${provider}.`));
+            if (embedded) placeholder.append(button(`Load ${provider} player`, null, () => {
+                const frame = el('iframe', { src: embed.href, title: `${titleFor(item)} on ${provider}`,
+                    allow: 'encrypted-media; picture-in-picture; fullscreen', allowfullscreen: true,
+                    sandbox: 'allow-scripts allow-same-origin allow-presentation', referrerpolicy: 'strict-origin-when-cross-origin' });
+                placeholder.replaceWith(frame);
+                frame.focus();
+            }, 'ig-primary'));
+            playerHost.append(placeholder);
             if (watch) playerHost.append(el('a', { class: 'ig-button ig-provider-watch', href: watch.href,
                 target: '_blank', rel: 'noopener noreferrer' }, icon('play'), `Watch on ${provider}`));
         }
@@ -1222,9 +1239,9 @@
                     save.disabled = true;
                     select.disabled = true;
                     try {
-                        await api(path + '/visibility', { visibility: select.value, album: albumContext });
+                        const { item: updated } = await api(path + '/visibility', { visibility: select.value, album: albumContext });
                         dialog.close();
-                        notify(`${videoItem ? 'Video' : 'Photo'} visibility updated.`);
+                        notify(updated.status === 'pending' ? 'Public visibility is pending review.' : `${videoItem ? 'Video' : 'Photo'} visibility updated.`);
                         await refreshList();
                     } catch (error) {
                         notify(error.message, true, feedback);
@@ -1234,8 +1251,7 @@
                         select.disabled = false;
                     }
                 }
-                panel.append(el('div', { class: 'ig-panel-form' }, field('Change visibility', select,
-                    actor.publish ? null : 'Public visibility requires approval.'), save));
+                panel.append(el('div', { class: 'ig-panel-form' }, field('Change visibility', select, approvalHelp), save));
             }
             if (state.section === 'review' && item.status === 'pending' && albumContext) panel.append(reviewForm(path, albumContext, item));
             if (item.can_tag) panel.append(editTagForm(item, path));
@@ -1295,7 +1311,7 @@
                     const visibility = visibilitySelect('', false, true);
                     const submit = el('button', { type: 'submit', class: 'ig-button ig-primary' }, `Add ${mediaName(item)}`);
                     const form = el('form', { class: 'ig-inline-form' }, field('Album', album),
-                        field('Placement visibility', visibility, actor.publish ? null : 'Public placements require approval.'),
+                        field('Placement visibility', visibility, approvalHelp),
                         el('div', { class: 'ig-actions' }, submit));
                     form.addEventListener('submit', async event => {
                         event.preventDefault();
@@ -1329,10 +1345,12 @@
             const reason = el('textarea', { rows: '3', maxlength: '2000' });
             const approve = button('Approve', null, () => decide('approve'), 'ig-primary');
             const reject = button('Reject', null, () => decide('reject'), 'ig-danger');
+            const blocked = item.can_approve === false;
+            approve.disabled = blocked;
             reason.addEventListener('input', () => reason.setCustomValidity(''));
 
             async function decide(action) {
-                if (pending) return;
+                if (pending || (action === 'approve' && blocked)) return;
                 const explanation = reason.value.trim();
                 if (action === 'reject' && !explanation) {
                     reason.setCustomValidity('Enter a reason for rejecting this submission.');
@@ -1352,10 +1370,12 @@
                     notify(error.message, true, feedback);
                 } finally {
                     pending = false;
-                    approve.disabled = reject.disabled = reason.disabled = false;
+                    approve.disabled = blocked;
+                    reject.disabled = reason.disabled = false;
                 }
             }
             return el('div', { class: 'ig-panel-form' }, el('h3', {}, 'Review public submission'),
+                blocked ? el('p', { class: 'ig-system-alert' }, 'Another publisher must approve this submission. You can still reject it.') : null,
                 field('Rejection reason', reason, 'Required when rejecting.'), el('div', { class: 'ig-actions' }, approve, reject));
         }
 
@@ -1428,15 +1448,20 @@
         (isVideo(items[index]) ? stage : close).focus();
     }
 
+    function videoResolution(short) {
+        return `${short === 2160 ? 4096 : Math.ceil(short * 16 / 9)} × ${short} px`;
+    }
+
     function showUpload(destination = null) {
         if (uploadView) {
             content.replaceChildren(...uploadView.nodes);
-            uploadView.refreshVideoSettings();
             if (destination) uploadView.loadAlbums(destination);
             return;
         }
-        let enabledProviders;
-        let videoLimit;
+        const enabledProviders = actor.external_links ? allowedProviders : [];
+        const videoLimit = actor.video_max_mib ?? 64;
+        const photoLimit = actor.image_max_mib ?? 10;
+        const pixelLimit = actor.image_max_mp ?? 24;
         const videoUploads = actor.video_uploads !== false;
         const chooseLabel = videoUploads ? 'Choose photos and videos' : 'Choose photos';
         const chooser = el('input', { class: 'ig-file', type: 'file', multiple: true,
@@ -1445,11 +1470,14 @@
         const linkInput = el('textarea', { rows: 2, inputmode: 'url', maxlength: 12000, placeholder: 'https://…' });
         const addLink = button('Add video links', 'plus', queueLinks);
         addLink.disabled = true;
-        const allowedProviderNames = el('p', { class: 'ig-help' });
-        const videoRequirements = el('span', {});
-        const linkPanel = el('div', { class: 'ig-form-panel ig-link-panel' },
+        const allowedProviderNames = enabledProviders.map(provider => providers[provider]).filter(Boolean).join(', ');
+        const videoRequirements = videoUploads
+            ? `Videos · MP4 (H.264) or WebM (VP8/VP9) · up to ${videoLimit} MiB, ${actor.video_max_seconds ?? 600} seconds and ${videoResolution(actor.video_max_height ?? 1080)} in either orientation`
+            : 'Video file uploads are unavailable.' + (enabledProviders.length ? ' You can still add video links below.' : '');
+        const linkPanel = el('div', { class: 'ig-form-panel ig-link-panel', hidden: !enabledProviders.length },
             field('Video links', linkInput, 'Paste one link per line.'),
-            allowedProviderNames, el('p', { class: 'ig-help' }, 'The provider controls access to the original video.'), addLink);
+            el('p', { class: 'ig-help' }, allowedProviderNames),
+            el('p', { class: 'ig-help' }, 'The provider controls access to the original video.'), addLink);
         const previews = el('ul', { class: 'ig-previews', 'aria-label': 'Selected media' });
         const batchHelp = el('p', { class: 'ig-help', hidden: true }, 'Choose defaults for the batch, then open each item’s options to customize it.');
         const errors = el('div', { class: 'ig-notice', role: 'status', hidden: true });
@@ -1467,7 +1495,7 @@
         const albumStatus = el('p', { class: 'ig-help', role: 'status', hidden: true });
         const batchFields = el('fieldset', { class: 'ig-form-panel ig-batch-fields' }, el('legend', { class: 'ig-sr-only' }, 'Upload defaults'),
             field('Album (optional)', album, 'Media without an album goes to Unsorted.'), albumStatus,
-            field('Visibility', select, actor.publish ? null : 'Public placements are held for approval.'),
+            field('Visibility', select, approvalHelp),
             field('Title (optional)', title), field('Description (optional)', description), tags.node,
             el('p', { class: 'ig-help' }, 'People with access can view and download your media. By uploading, you allow authorized staff to reuse it for organizational purposes. The gallery credits you as the contributor.'),
             submit, progress,
@@ -1475,27 +1503,16 @@
         const form = el('form', { class: 'ig-upload-form' },
             el('div', { class: 'ig-upload-files' },
                 el('label', { class: 'ig-drop' }, chooser, icon('upload'), el('strong', {}, chooseLabel),
-                    el('span', {}, 'Photos · JPEG, PNG or WebP · up to 10 MiB and 20 MP each'),
-                    videoRequirements),
+                    el('span', {}, `Photos · JPEG, PNG or WebP · up to ${photoLimit} MiB and ${pixelLimit} MP each`),
+                    el('span', {}, videoRequirements)),
                 linkPanel, errors, batchHelp, previews),
             batchFields);
-        uploadView = { nodes: [sectionHeading('Add media'), form], loadAlbums, refreshVideoSettings };
+        uploadView = { nodes: [sectionHeading('Add media'), form], loadAlbums };
         content.replaceChildren(...uploadView.nodes);
         album.addEventListener('change', syncInheritance);
         linkInput.addEventListener('input', syncUploadControls);
-        refreshVideoSettings();
         syncInheritance();
         loadAlbums(destination);
-
-        function refreshVideoSettings() {
-            enabledProviders = actor.video_providers ?? Object.keys(providers);
-            videoLimit = actor.video_max_mib ?? 64;
-            videoRequirements.textContent = videoUploads
-                ? `Videos · MP4 (H.264) or WebM (VP8/VP9) · up to ${videoLimit} MiB each`
-                : 'Video file uploads are unavailable.' + (enabledProviders.length ? ' You can still add video links below.' : '');
-            allowedProviderNames.textContent = enabledProviders.map(provider => providers[provider]).filter(Boolean).join(', ');
-            linkPanel.hidden = !enabledProviders.length && !linkInput.value.trim();
-        }
 
         function syncInheritance() {
             select.querySelector('option[value="inherit"]').disabled = album.value === 'unsorted';
@@ -1644,16 +1661,16 @@
                     invalid.push(`${source.name} must be a ${videoUploads ? 'JPEG, PNG, WebP, MP4 or WebM' : 'JPEG, PNG or WebP'}.`);
                     continue;
                 }
-                if (source.size > 10 * 1048576) {
-                    invalid.push(`${source.name} exceeds the 10 MiB photo limit.`);
+                if (source.size > photoLimit * 1048576) {
+                    invalid.push(`${source.name} exceeds the ${photoLimit} MiB photo limit.`);
                     continue;
                 }
                 let image;
                 try {
                     image = await createImageBitmap(source);
                     const { width, height } = image;
-                    if (width * height > 20_000_000) {
-                        invalid.push(`${source.name} exceeds 20 MP.`);
+                    if (width * height > pixelLimit * 1_000_000 || Math.max(width, height) > 16383) {
+                        invalid.push(`${source.name} exceeds ${pixelLimit} MP or 16,383 pixels on one side.`);
                         continue;
                     }
                     const scale = Math.min(134 / width, 96 / height, 1);
@@ -1702,6 +1719,7 @@
             const fields = { title: title.value.trim(), description: description.value.trim(), visibility: select.value, album: album.value, tags: tags.values() };
             const files = selected.slice();
             const failures = [];
+            let awaitingReview = 0;
             chooser.disabled = batchFields.disabled = true;
             notify('', false, errors);
             renderPreviews();
@@ -1718,16 +1736,22 @@
                 body.append('description', options?.editDescription.checked ? options.customDescription.value.trim() : fields.description);
                 body.append('tags', JSON.stringify(options?.editTags.checked ? options.tags.values() : fields.tags));
                 try {
-                    await api('/items', body);
+                    const { item } = await api('/items', body);
+                    if (item.status === 'pending') awaitingReview++;
                     selected.splice(selected.indexOf(file), 1);
                 } catch (error) {
                     failures.push(`${file.name} — ${error.message}`);
+                    if ([429, 503, 507].includes(error.status) && index + 1 < files.length) {
+                        failures.push('Batch paused. Remaining items are still selected for retry.');
+                        break;
+                    }
                 }
             }
             processing = false;
             chooser.disabled = batchFields.disabled = false;
-            const done = files.length - failures.length;
-            const uploaded = `${done} ${done === 1 ? 'item' : 'items'} submitted.`;
+            const done = files.length - selected.length;
+            const uploaded = `${done} ${done === 1 ? 'item' : 'items'} submitted.` +
+                (awaitingReview ? ` ${awaitingReview} pending review.` : '');
             if (!failures.length) {
                 uploadView = undefined;
                 notify(uploaded);
@@ -1956,6 +1980,73 @@
         return { node, load };
     }
 
+    const accessRights = [
+        ['member', 'Member', 'View member media and contribute.'],
+        ['publish', 'Publish', 'Publish media and review submissions.'],
+        ['manager', 'Manage', 'Change visibility and handle removal requests for accessible media.'],
+        ['gallery_admin', 'Gallery manager',
+            'Includes membership, album management, tags and recovery. Publishing is separate. Only BookStack admins can change gallery settings.'],
+    ];
+    const albumRights = [
+        ['create_album', 'Top level', 'Create top-level albums.'],
+        ['create_subalbum', 'Sub-albums', 'Create albums inside existing albums.'],
+        ['delete_album', 'Delete', 'Move albums you manage to the Recycle Bin.'],
+    ];
+    const rightLabels = { site_admin: 'BookStack admin', ...Object.fromEntries(accessRights),
+        create_album: 'Create albums', create_subalbum: 'Create sub-albums', delete_album: 'Delete albums' };
+
+    function userPermissions({ id, name, roles, effective, sources }) {
+        const names = new Map(roles.map(role => [role.id, role.name]));
+        const rights = [];
+        const details = el('div', { class: 'ig-permission-key' },
+            el('p', {}, el('strong', {}, 'BookStack roles'), ' · ', [...names.values()].join(', ') || 'None'));
+        for (const [key, label] of Object.entries(rightLabels)) {
+            const grants = sources[key] || [];
+            if (!effective[key] && !grants.length) continue;
+            if (effective[key]) rights.push(label);
+            const from = grants.map(roleId => names.get(roleId) || `Role #${roleId}`).join(', ');
+            const inactive = effective[key] ? '' : ' (inactive until membership is granted)';
+            details.append(el('p', {}, el('strong', {}, label), inactive, ' · ', from || 'Automatic'));
+        }
+        return el('details', {}, el('summary', {}, el('strong', {}, `${name} #${id}`),
+            ' · ', rights.join(', ') || 'No gallery access'), details);
+    }
+
+    function permissionLookup() {
+        const query = el('input', { type: 'search', placeholder: 'Name or #ID', maxlength: 150, 'aria-label': 'BookStack user' });
+        const form = el('form', { class: 'ig-actions', role: 'search', 'aria-label': 'Gallery permissions' },
+            el('div', { class: 'ig-search' }, icon('search'), query),
+            el('button', { class: 'ig-button', type: 'submit' }, 'Check access'));
+        const status = el('p', { role: 'status', class: 'ig-save-result', hidden: true });
+        const results = el('div', {});
+        const node = el('section', { class: 'ig-user-permissions' }, el('h3', {}, 'Effective permissions by user'),
+            el('p', { class: 'ig-help' }, 'Shows saved gallery-wide permissions. Album rules may differ. Open a user to see which roles grant access.'), form, status, results);
+        let request;
+        function reset() {
+            request?.abort();
+            results.replaceChildren();
+            notify('', false, status);
+        }
+        query.addEventListener('input', reset);
+        form.addEventListener('submit', async event => {
+            event.preventDefault();
+            reset();
+            request = new AbortController();
+            const { signal } = request;
+            notify('Checking access…', false, status);
+            try {
+                const { users, more } = await api('/permissions?' + new URLSearchParams({ q: query.value.trim() }), undefined, signal);
+                if (signal.aborted) return;
+                results.replaceChildren(...users.map(userPermissions));
+                notify(!users.length ? 'No matching users.' : more ? `Showing the first ${users.length} matches. Narrow your search.`
+                    : `${users.length} ${users.length === 1 ? 'user' : 'users'} found.`, false, status);
+            } catch (error) {
+                if (!signal.aborted) notify(error.message, true, status);
+            }
+        });
+        return { node, reset };
+    }
+
     function roleSettings(config, section, help, permissions) {
         const header = el('tr', {}, el('th', { scope: 'col' }, 'BookStack role'),
             ...permissions.map(([, label]) => el('th', { scope: 'col' }, label)));
@@ -1970,14 +2061,50 @@
                 type: 'checkbox', name, value: role.id, checked, 'aria-label': `${role.name} — ${label}`,
             })));
         }
-        const rows = config.roles.map(role => el('tr', {}, el('th', { scope: 'row' }, role.name),
+        const registrationLabel = el('small', { class: 'ig-registration-role' }, 'Default for new users');
+        const rows = config.roles.map(role => el('tr', {}, el('th', { scope: 'row', 'data-role-id': role.id }, role.name),
             ...permissions.map(permission => permissionCell(role, permission))));
         const table = el('table', { class: 'ig-permissions', 'aria-labelledby': `ig-tab-${section}` },
             el('thead', {}, header), el('tbody', {}, ...rows));
-        const read = data => Object.fromEntries(permissions.map(([name]) => [name, data.getAll(name).map(Number)]));
-        return settingsForm(section, read, el('p', { class: 'ig-help' }, help), table,
+        const approval = section === 'access' ? toggleSetting(config, 'independent_approval', 'Require independent approval',
+            'A publisher other than the uploader or submitter must approve each public submission. Make sure another publisher is available.') : null;
+        const warning = el('p', { class: 'ig-system-alert', role: 'status', hidden: true });
+        function refresh() {
+            const role = config.roles.find(role => role.is_default);
+            warning.hidden = true;
+            registrationLabel.remove();
+            if (!role) return;
+            table.querySelector(`th[data-role-id="${role.id}"]`)?.append(registrationLabel);
+            // Combine edits in this section with saved grants from the other section.
+            const assigned = key => table.querySelector(`input[type="checkbox"][name="${key}"][value="${role.id}"]`)?.checked
+                ?? config[key].includes(role.id);
+            const elevated = Object.keys(rightLabels).filter(key => key !== 'site_admin' && key !== 'member' && assigned(key));
+            if (!elevated.length && !role.is_admin) return;
+            const rights = elevated.map(key => rightLabels[key]);
+            if (role.is_admin) rights.unshift(rightLabels.site_admin);
+            warning.textContent = `BookStack assigns “${role.name}” to new users. This role grants ${rights.join(', ')}. ` +
+                'Gallery membership from any role can activate these permissions.';
+            warning.hidden = false;
+            if (elevated.some(key => !config[key].includes(role.id)) || (assigned('member') && !config.member.includes(role.id))) {
+                return role.id;
+            }
+        }
+        function read(data) {
+            const values = Object.fromEntries(permissions.map(([name]) => [name, data.getAll(name).map(Number)]));
+            if (approval) values.independent_approval = approval.input.checked;
+            const confirmRole = refresh();
+            if (confirmRole != null) {
+                if (!window.confirm(`${warning.textContent}\n\nSave these permissions for the default registration role?`)) return null;
+                values.confirm_default_role = confirmRole;
+            }
+            return values;
+        }
+        const node = settingsForm(section, read, el('p', { class: 'ig-help' }, help), table, warning,
             el('div', { class: 'ig-permission-key' }, ...permissions.map(([, label, detail]) =>
-                el('p', {}, el('strong', {}, label), ' · ', detail))));
+                el('p', {}, el('strong', {}, label), ' · ', detail))), approval?.node);
+        table.addEventListener('input', refresh);
+        refresh();
+        return { node, refresh };
     }
 
     function numberSetting(config, name, label, unit, min, max, detail) {
@@ -1989,17 +2116,98 @@
         return { input, node };
     }
 
+    function toggleSetting(config, name, label, detail) {
+        const input = el('input', { type: 'checkbox', name, checked: config[name],
+            'aria-label': label, 'aria-describedby': `ig-help-${name}` });
+        const node = el('label', { class: 'ig-field ig-setting-row ig-setting-toggle' },
+            input, el('span', {}, label, el('small', { id: `ig-help-${name}` }, detail)));
+        return { input, node };
+    }
+
+    function optionForm(section, ...options) {
+        const read = data => Object.fromEntries(options.map(({ input, name }) => {
+            if (name) return [name, data.getAll(name)];
+            return [input.name, input.type === 'checkbox' ? input.checked : input.valueAsNumber];
+        }));
+        return settingsForm(section, read, ...options.map(option => option.node));
+    }
+
+    function imageSettings(config) {
+        const form = optionForm('images',
+            numberSetting(config, 'image_max_mib', 'Maximum image size', 'MiB', 1, 30, 'Per JPEG, PNG or WebP file.'),
+            numberSetting(config, 'image_max_mp', 'Maximum resolution', 'MP', 1, 40, 'Width × height in millions of pixels. Each side is limited to 16,383 pixels.'),
+            numberSetting(config, 'image_quality', 'JPEG and WebP quality', '%', 60, 100, 'Higher quality uses more storage.'),
+            toggleSetting(config, 'retain_originals', 'Keep a private copy of new originals',
+                'Originals may include location and device data. Keeping them uses extra storage. Turning this off affects future uploads only.'));
+        form.prepend(el('p', { class: 'ig-help' }, 'The gallery re-encodes new images for viewing and download, removing GPS, device, author and comment metadata.'));
+        return form;
+    }
+
     function videoSettings(config) {
-        const size = numberSetting(config, 'video_max_mib', 'Maximum upload size', 'MiB', 1, 90,
-            'Choose 1–90 MiB per MP4 or WebM file.');
+        const short = numberSetting(config, 'video_max_height', 'Maximum short side', 'px', 240, 2160, '');
+        const form = optionForm('videos',
+            numberSetting(config, 'video_max_mib', 'Maximum video size', 'MiB', 1, 90, 'Per MP4 or WebM file.'),
+            numberSetting(config, 'video_max_seconds', 'Maximum duration', 'sec', 1, 3600, 'Up to one hour per video.'),
+            short);
+        function updateResolution() {
+            short.node.querySelector('small').textContent = short.input.validity.valid
+                ? `Up to ${videoResolution(short.input.valueAsNumber)}, landscape or portrait.`
+                : 'Choose 240–2160 pixels.';
+        }
+        short.input.addEventListener('input', updateResolution);
+        form.addEventListener('saved', updateResolution);
+        updateResolution();
+        return form;
+    }
+
+    function externalSettings(config) {
         const sources = el('fieldset', { class: 'ig-providers' }, el('legend', {}, 'External video providers'),
-            el('p', { class: 'ig-help' }, 'Allow new links from these providers. Existing links stay available.'),
+            el('p', { class: 'ig-help' }, 'Unchecking a provider blocks new links, thumbnails and embedded players. Existing direct links stay available.'),
             el('div', { class: 'ig-roles' }, ...Object.entries(providers).map(([id, label]) =>
                 el('label', { class: 'ig-role' }, el('input', { type: 'checkbox', name: 'video_providers',
                     value: id, checked: config.video_providers.includes(id) }), label))));
-        return settingsForm('videos', data => ({
-            video_max_mib: size.input.valueAsNumber, video_providers: data.getAll('video_providers'),
-        }), size.node, sources);
+        return optionForm('external',
+            toggleSetting(config, 'external_links', 'Allow new video links', 'Contributors can submit links from the providers selected below.'),
+            toggleSetting(config, 'external_thumbnails', 'Load YouTube thumbnails',
+                'When enabled, browsing a gallery can share the viewer’s IP address with YouTube. Otherwise the gallery shows a local icon.'),
+            toggleSetting(config, 'external_players', 'Offer embedded players',
+                'YouTube and Vimeo load only when a viewer clicks to load the player. Turn off to show direct links only.'),
+            { name: 'video_providers', node: sources });
+    }
+
+    function limitSettings(config) {
+        const warning = numberSetting(config, 'warn_percent', 'Disk usage warning', '%', 1, 98, 'Warn administrators when disk usage reaches this level.');
+        const stop = numberSetting(config, 'stop_percent', 'Stop uploads', '%', 2, 99, 'Set above the warning level.');
+        const form = optionForm('limits',
+            numberSetting(config, 'uploads_minute', 'Uploads per minute', 'items', 1, 500, 'Per contributor.'),
+            numberSetting(config, 'uploads_day', 'Uploads per 24 hours', 'items', 1, 10000, 'Per contributor, over a rolling day.'),
+            numberSetting(config, 'upload_mib_day', 'Upload volume per 24 hours', 'MiB', 1, 1048576, 'Combined file size per contributor.'),
+            numberSetting(config, 'storage_mib_user', 'Storage per contributor', 'MiB', 0, 1048576, 'Recycled items count until permanently removed. Set to 0 for unlimited storage.'),
+            numberSetting(config, 'video_jobs', 'Concurrent video jobs', 'jobs', 1, 8, 'Maximum across the gallery.'),
+            numberSetting(config, 'reserve_mib', 'Minimum free disk space', 'MiB', 512, 1048576, 'Keep this much space free even below the stop threshold.'),
+            warning, stop);
+        function updateMinimum() {
+            stop.input.min = warning.input.validity.valid ? warning.input.valueAsNumber + 1 : 2;
+        }
+        warning.input.addEventListener('input', updateMinimum);
+        form.addEventListener('saved', updateMinimum);
+        updateMinimum();
+        return form;
+    }
+
+    function securitySettings(config, system) {
+        const scan = toggleSetting(config, 'scan_uploads', 'Require malware scanning',
+            'Scan new file uploads with ClamAV. Files are rejected if the scan fails or the scanner is unavailable.');
+        if (!system.scanner && !config.scan_uploads) scan.input.disabled = true;
+        const form = optionForm('security',
+            scan,
+            toggleSetting(config, 'security_alerts', 'Show security notices',
+                'Alert site administrators in Gallery settings about storage, scanner failures and repeated blocked actions.'),
+            numberSetting(config, 'audit_days', 'Activity log retention', 'days', 1, 365,
+                'Older entries are removed automatically. Shortening this period can permanently remove history.'));
+        form.prepend(el('p', { class: system.scanner ? 'ig-system-ready' : 'ig-system-alert' },
+            system.scanner ? 'ClamAV scanner available.' : 'Install a trusted local ClamAV scanner and reload this page to enable scanning. Required scans block file uploads while the scanner is unavailable.'));
+        return form;
     }
 
     function recoverySettings(config) {
@@ -2039,11 +2247,14 @@
         form.addEventListener('submit', async event => {
             event.preventDefault();
             if (submit.disabled) return;
-            const payload = { section, ...read(new FormData(form)) };
-            // All four sections update one stored map. Only allow one save at a time.
+            const values = read(new FormData(form));
+            if (values == null) return;
+            const payload = { section, ...values };
+            // All sections update one stored map. Only allow one save at a time.
             const saves = root.querySelectorAll('.ig-settings-form button[type="submit"]');
             saves.forEach(control => { control.disabled = true; });
-            inputs.forEach(input => { input.disabled = true; });
+            const editable = inputs.filter(input => !input.disabled);
+            editable.forEach(input => { input.disabled = true; });
             result.classList.remove('ig-saved');
             notify('Saving…', false, result);
             try {
@@ -2052,26 +2263,46 @@
                 for (const input of inputs) {
                     if (input.type === 'checkbox') {
                         const value = input.name === 'video_providers' ? input.value : Number(input.value);
-                        input.defaultChecked = input.checked = saved[input.name].includes(value);
+                        const setting = saved[input.name];
+                        input.defaultChecked = input.checked = Array.isArray(setting) ? setting.includes(value) : setting;
                     } else {
                         input.defaultValue = input.value = saved[input.name];
                     }
                 }
-                form.dispatchEvent(new Event('saved'));
+                form.dispatchEvent(new CustomEvent('saved', { bubbles: true, detail: saved }));
                 document.getElementById(`ig-tab-${section}`).classList.remove('ig-unsaved');
                 result.classList.add('ig-saved');
                 notify('Changes saved.', false, result);
             } catch (error) {
                 notify(error.message, true, result);
             } finally {
-                inputs.forEach(input => { input.disabled = false; });
+                editable.forEach(input => { input.disabled = false; });
                 saves.forEach(control => { control.disabled = false; });
             }
         });
         return form;
     }
 
-    function systemSettings(system) {
+    function diskAlert({ warning, stopped }) {
+        if (!warning && !stopped) return null;
+        return el('p', { class: 'ig-system-alert', role: 'status' },
+            stopped ? 'Uploads blocked by disk limits. Free up space or review ' : 'Disk usage has reached the warning level. Review ',
+            el('a', { href: '#limits' }, 'resource limits'), '.');
+    }
+
+    function systemWarnings(system, config) {
+        const used = system.total_mib > 0 && system.free_mib != null ? 100 * (1 - system.free_mib / system.total_mib) : null;
+        return el('div', { class: 'ig-system-warnings' },
+            used == null ? el('p', { class: 'ig-system-alert' }, 'Disk capacity unavailable. Uploads may be blocked.') :
+                diskAlert({ warning: used >= config.warn_percent,
+                    stopped: used >= config.stop_percent || system.free_mib < config.reserve_mib }),
+            !system.scanner ? el('p', { class: 'ig-system-alert' },
+                config.scan_uploads ? 'Required scanner unavailable. File uploads are blocked.' : 'ClamAV unavailable. File uploads are not scanned.') : null,
+            system.upload_mib != null && system.upload_mib < Math.max(config.image_max_mib, system.ffmpeg ? config.video_max_mib : 0)
+                ? el('p', { class: 'ig-system-alert' }, 'The PHP upload limit is lower than a configured file limit.') : null);
+    }
+
+    function systemSettings(system, config) {
         const { enabled, initialized, existing } = system;
         const stateLabel = enabled ? 'Active' : initialized ? 'Paused' : 'Setup required';
         const actionLabel = enabled ? 'Pause gallery' : initialized ? 'Resume gallery' : 'Enable gallery';
@@ -2120,11 +2351,97 @@
                 el('div', { class: 'ig-system-path', dir: 'ltr' }, system.path),
                 el('p', { class: 'ig-help' }, 'Include this entire folder and the BookStack database in your backups.')),
             el('section', {}, el('h3', {}, 'Server checks'),
+                systemWarnings(system, config),
                 el('dl', { class: 'ig-system-checks' },
-                    detail('Free space', size(system.free_mib)), detail('PHP upload limit', size(system.upload_mib)),
-                    check('SQLite', system.sqlite), check('GD', system.gd), check('FFmpeg', system.ffmpeg)),
+                    detail('Free space', size(system.free_mib)), detail('Disk capacity', size(system.total_mib)),
+                    detail('PHP upload limit', size(system.upload_mib)), check('SQLite', system.sqlite),
+                    check('GD', system.gd), check('Video tools', system.ffmpeg), check('ClamAV', system.scanner)),
                 !system.ffmpeg ? el('p', { class: 'ig-help' },
-                    'Video file uploads require FFmpeg. You can still allow links from external video providers.') : null));
+                    'Video file uploads require FFmpeg, ffprobe and prlimit.') : null));
+    }
+
+    function storageSize(bytes) {
+        if (!bytes) return '0 B';
+        const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB'];
+        const power = Math.min(Math.floor(Math.log(bytes) / Math.log(1024)), units.length - 1);
+        return `${(bytes / 1024 ** power).toLocaleString(undefined, { maximumFractionDigits: 2 })} ${units[power]}`;
+    }
+
+    function usageReport({ disk, users, totals }, config) {
+        const userLimit = config.storage_mib_user * 1048576;
+        const row = (label, usage, over = false) => el('tr', {},
+            el('th', { scope: 'row' }, label),
+            el('td', {}, usage.items.toLocaleString()),
+            el('td', {}, storageSize(usage.bytes), over ? el('strong', { class: 'ig-limit-reached' }, 'Quota reached') : null),
+            el('td', {}, storageSize(usage.recycled_bytes)));
+        const table = el('table', { class: 'ig-usage-table', 'aria-label': 'Gallery storage by contributor' },
+            el('thead', {}, el('tr', {}, ...['Contributor', 'Items', 'Size', 'In bin'].map(label => el('th', { scope: 'col' }, label)))),
+            el('tbody', {}, ...users.map(user => row(`${user.author || 'Unknown'} (#${user.owner_id})`, user,
+                userLimit > 0 && user.bytes >= userLimit))),
+            el('tfoot', {}, row('Total', totals)));
+        return el('div', { class: 'ig-system' },
+            el('section', {}, el('h3', {}, 'Disk usage'), diskAlert(disk),
+                el('p', {}, `${disk.used_percent}% used · ${storageSize(disk.free_bytes)} free of ${storageSize(disk.total_bytes)}`),
+                el('progress', { value: disk.used_percent, max: 100, 'aria-label': 'Disk space used' }),
+                el('p', { class: 'ig-help' }, `${storageSize(disk.reserved_bytes)} reserved for pending uploads · Minimum free space ${storageSize(config.reserve_mib * 1048576)}`),
+                el('p', { class: 'ig-help' }, `Warn at ${config.warn_percent}% · Stop at ${config.stop_percent}% · `,
+                    el('a', { href: '#limits' }, 'Resource limits'))),
+            el('section', {}, el('h3', {}, 'Gallery storage'),
+                el('p', {}, `Per contributor · ${userLimit ? storageSize(userLimit) : 'Unlimited'}`),
+                el('p', { class: 'ig-help' }, 'Sizes include recycled items. Duplicate uploads count separately, even when they share the same file on disk.'),
+                table));
+    }
+
+    function activityReport(events) {
+        const denials = new Map();
+        const rows = events.map(event => {
+            const blocked = ['Access denied', 'Upload blocked'].includes(event.action);
+            if (blocked) denials.set(event.actor_id, (denials.get(event.actor_id) || 0) + 1);
+            return el('li', {}, el('div', { class: 'ig-system-header' },
+                el('strong', { class: blocked ? 'ig-limit-reached' : '' }, event.action),
+                el('time', { class: 'ig-help', datetime: event.created_at }, deadline(event.created_at))),
+                el('p', {}, event.actor_name || 'Unknown', event.actor_id ? ` (#${event.actor_id})` : null,
+                    event.target ? ` · ${event.target}` : null),
+                event.details ? el('p', { class: 'ig-help' }, event.details) : null);
+        });
+        const repeated = [...denials].filter(([, count]) => count > 1).map(([id, count]) => `#${id} (${count})`);
+        return el('div', {},
+            repeated.length ? el('p', { class: 'ig-system-alert' },
+                `Repeated denials in the entries shown for ${repeated.join(', ')}. Check permissions and upload limits.`) : null,
+            rows.length ? el('ol', { class: 'ig-activity' }, ...rows) : el('p', { class: 'ig-help' }, 'No activity recorded.'));
+    }
+
+    function settingsReport(section, config) {
+        const result = el('p', { class: 'ig-save-result', role: 'status' });
+        const body = el('div');
+        const refresh = button('Refresh', 'restore', () => load());
+        const more = button('Show older entries', null, () => load(events.at(-1).id));
+        more.hidden = true;
+        const node = el('div', { class: 'ig-system' }, el('div', { class: 'ig-actions' }, refresh, result), body,
+            el('div', { class: 'ig-actions' }, more));
+        let events = [];
+        async function load(before) {
+            if (refresh.disabled) return;
+            refresh.disabled = more.disabled = true;
+            notify('Loading…', false, result);
+            try {
+                const data = await api(`/${section}` + (before ? `?before=${encodeURIComponent(before)}` : ''));
+                if (section === 'activity') {
+                    events = before ? events.concat(data.events) : data.events;
+                    body.replaceChildren(activityReport(events));
+                    more.hidden = !data.more;
+                    notify(`${events.length} ${events.length === 1 ? 'entry' : 'entries'} shown · ${config.audit_days} ${config.audit_days === 1 ? 'day' : 'days'} retained`, false, result);
+                } else {
+                    body.replaceChildren(usageReport(data, config));
+                    notify('', false, result);
+                }
+            } catch (error) {
+                notify(error.message, true, result);
+            } finally {
+                refresh.disabled = more.disabled = false;
+            }
+        }
+        return { node, load };
     }
 
     async function showSettings() {
@@ -2132,27 +2449,29 @@
         try {
             const [config, system] = await Promise.all([api('/settings'), api('/system')]);
             const tags = system.enabled ? tagManagement(config.roles) : null;
-            const categories = [
-                ['system', 'System & storage', 'settings', systemSettings(system)],
-                ['access', 'Access & roles', 'user', roleSettings(config, 'access',
-                    'Publishing and management require membership. Permissions can come from different roles.', [
-                        ['member', 'Member', 'View member media and contribute.'],
-                        ['publish', 'Publish', 'Publish media and review submissions.'],
-                        ['manager', 'Manage', 'Change visibility and handle removal requests for accessible media.'],
-                        ...(actor.site_admin ? [['gallery_admin', 'Gallery admin',
-                            'Manage gallery settings, tags and recovery. Only BookStack admins can grant this role. Publishing is separate.']] : []),
-                    ])],
-                ['albums', 'Albums', 'album', roleSettings(config, 'albums',
-                    'These permissions require gallery membership. Public albums also require publishing rights.', [
-                        ['create_album', 'Top level', 'Create top-level albums.'],
-                        ['create_subalbum', 'Sub-albums', 'Create albums inside existing albums.'],
-                        ['delete_album', 'Delete', 'Move albums you manage to the Recycle Bin.'],
-                    ])],
+            const usage = actor.site_admin && system.initialized ? settingsReport('usage', config) : null;
+            const activity = actor.site_admin && system.initialized ? settingsReport('activity', config) : null;
+            const lookup = actor.site_admin ? permissionLookup() : null;
+            const access = actor.site_admin ? roleSettings(config, 'access',
+                'Publishing and moderation require membership. Permissions can come from different roles.', accessRights) : null;
+            const albums = actor.site_admin ? roleSettings(config, 'albums',
+                'These permissions require gallery membership. Public albums also require publishing rights.', albumRights) : null;
+            const categories = actor.site_admin ? [
+                ['system', 'System & storage', 'settings', systemSettings(system, config)],
+                ['access', 'Access & roles', 'user', el('div', {}, access.node, lookup.node)],
+                ['albums', 'Albums', 'album', albums.node],
+                ['images', 'Images & metadata', 'image', imageSettings(config)],
                 ['videos', 'Videos', 'video', videoSettings(config)],
+                ['external', 'External content', 'play', externalSettings(config)],
+                ['limits', 'Resource limits', 'settings', limitSettings(config)],
+                ['security', 'Security', 'review', securitySettings(config, system)],
                 ['recovery', 'Removal & recovery', 'restore', recoverySettings(config)],
-                ['tags', 'Tags & categories', 'tag', tags?.node ?? el('p', {},
-                    'To manage tags and categories, enable the gallery in ', el('a', { href: '#system' }, 'System & storage'), '.')],
-            ];
+            ] : [];
+            categories.push(['tags', 'Tags & categories', 'tag', tags?.node ?? el('p', {},
+                actor.site_admin ? 'To manage tags and categories, enable the gallery in ' : 'Tag management is unavailable while the gallery is inactive.',
+                actor.site_admin ? el('a', { href: '#system' }, 'System & storage') : null)]);
+            if (usage) categories.push(['usage', 'Storage usage', 'grid', usage.node]);
+            if (activity) categories.push(['activity', 'Activity log', 'restore', activity.node]);
             const menu = el('div', { class: 'ig-settings-menu', role: 'tablist',
                 'aria-label': 'Gallery settings', 'aria-orientation': 'vertical' });
             const panels = categories.map(([key, label, glyph, editor], index) => {
@@ -2183,6 +2502,8 @@
                 });
                 const key = categories[index][0];
                 if (updateHash) history.replaceState(history.state, '', `#${key}`);
+                if (key === 'usage') usage.load();
+                if (key === 'activity') activity.load();
                 if (key === 'tags' && tags && !tagsLoaded) {
                     tagsLoaded = true;
                     tags.load();
@@ -2193,7 +2514,35 @@
                 const index = categories.findIndex(([key]) => key === requested);
                 activate(Math.max(0, index), false);
             }
-            root.replaceChildren(el('div', { class: 'ig-settings' }, menu, ...panels));
+            const settings = el('div', { class: 'ig-settings' }, menu, ...panels);
+            const alerts = el('div', { class: 'ig-system-warnings', role: 'status' });
+            function refreshAlerts() {
+                alerts.replaceChildren();
+                if (!actor.site_admin || !config.security_alerts || !system.initialized) return;
+                const messages = [];
+                if (system.recent_blocks >= 3) messages.push(el('a', { href: '#activity' },
+                    `${system.recent_blocks} blocked actions logged within the past hour`));
+                if (config.scan_uploads && !system.scanner) messages.push(el('a', { href: '#security' },
+                    'Required scanner unavailable. File uploads blocked.'));
+                if (system.total_mib && system.free_mib != null) {
+                    const used = 100 * (1 - system.free_mib / system.total_mib);
+                    if (used >= config.warn_percent || system.free_mib < config.reserve_mib) {
+                        messages.push(el('a', { href: '#usage' }, 'Review low disk space'));
+                    }
+                }
+                if (messages.length) alerts.append(el('div', { class: 'ig-system-alert' },
+                    ...messages.map(message => el('div', {}, message))));
+            }
+            settings.addEventListener('saved', event => {
+                Object.assign(config, event.detail);
+                access?.refresh();
+                albums?.refresh();
+                if (event.target === access?.node || event.target === albums?.node) lookup.reset();
+                settings.querySelector('.ig-system-warnings')?.replaceWith(systemWarnings(system, config));
+                refreshAlerts();
+            });
+            refreshAlerts();
+            root.replaceChildren(alerts, settings);
             new ResizeObserver(() => {
                 const vertical = getComputedStyle(menu).flexDirection === 'column';
                 menu.setAttribute('aria-orientation', vertical ? 'vertical' : 'horizontal');

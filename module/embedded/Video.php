@@ -14,7 +14,7 @@ trait Video
     // Only store URLs reconstructed from validated IDs. Never fetch a submitted URL.
     private function videoLink(string $url): array
     {
-        $enabled = array_intersect_key(self::VIDEO_NAMES, array_flip($this->actor['video_providers']));
+        $enabled = array_intersect_key(self::VIDEO_NAMES, array_flip($this->actor['video_providers'] ?? []));
         $available = 'Enabled providers are ' . (implode(', ', $enabled) ?: 'none') . '.';
         $invalid = 'Enter a supported HTTPS video link. ' . $available;
         $url = trim($url, ' ');
@@ -103,6 +103,14 @@ trait Video
         return ['url' => $canonical, 'provider' => $provider, 'embed_url' => $embed, 'thumbnail_url' => $thumbnail];
     }
 
+    private const VIDEO_LIMITER = '/usr/bin/prlimit';
+
+    private static function videoExecutable(string $path): bool
+    {
+        return @is_file($path) && @is_executable($path) && @fileowner($path) === 0
+            && ($mode = @fileperms($path)) && !($mode & 0022);
+    }
+
     public static function ffmpegPath(): ?string
     {
         foreach (['proc_open', 'proc_get_status', 'proc_terminate', 'proc_close'] as $function) {
@@ -110,8 +118,11 @@ trait Video
                 return null;
             }
         }
+        if (!self::videoExecutable(self::VIDEO_LIMITER)) {
+            return null;
+        }
         foreach (['/usr/bin/ffmpeg', '/usr/local/bin/ffmpeg'] as $path) {
-            if (@is_file($path) && @is_executable($path) && @fileowner($path) === 0 && !(@fileperms($path) & 0022)) {
+            if (self::videoExecutable($path) && self::videoExecutable(dirname($path) . '/ffprobe')) {
                 return $path;
             }
         }
@@ -181,17 +192,25 @@ trait Video
         $this->fail(415, self::VIDEO_ERROR);
     }
 
-    private function runVideoCommand(array $args, string $directory, string $name, int $timeout): ?string
+    private function runVideoCommand(array $args, string $directory, string $name, int $timeout, bool $probe = false): ?string
     {
         $limit = 2 * 1048576;
         $path = $directory . '/' . $name;
         $null = ['file', '/dev/null', 'w'];
-        $process = @proc_open([...$args, '-fs', (string) $limit, $name],
-            [['file', '/dev/null', 'r'], $null, $null], $pipes, $directory, ['LC_ALL' => 'C']);
-        if (!is_resource($process)) {
-            return null;
+        // max_alloc only restricts one allocation. Limit the whole process too.
+        $command = [self::VIDEO_LIMITER, '--as=1610612736:1610612736', "--cpu=$timeout:$timeout",
+            "--fsize=$limit:$limit", '--core=0:0', '--', ...$args];
+        if (!$probe) {
+            array_push($command, '-fs', (string) $limit, $name);
         }
+        $process = null;
         try {
+            $process = @proc_open($command,
+                [['file', '/dev/null', 'r'], $probe ? ['file', $path, 'xb'] : $null, $null],
+                $pipes, $directory, ['LC_ALL' => 'C', 'OPENBLAS_NUM_THREADS' => '1']);
+            if (!is_resource($process)) {
+                return null;
+            }
             $deadline = hrtime(true) + $timeout * 1000000000;
             while (($state = proc_get_status($process))['running']) {
                 if (hrtime(true) >= $deadline) {
@@ -205,29 +224,48 @@ trait Video
             }
             return @file_get_contents($path) ?: null;
         } finally {
-            proc_close($process);
+            if (is_resource($process)) {
+                proc_close($process);
+            }
             @unlink($path);
         }
     }
 
     private function videoTrack(string $probe, string $format): array
     {
-        preg_match_all('/^#codec_id (\d+): ([a-z0-9_]+)\r?$/m', $probe, $codecs, PREG_SET_ORDER);
-        preg_match_all('/^#dimensions (\d+): (\d+)x(\d+)\r?$/m', $probe, $sizes, PREG_SET_ORDER);
+        $info = json_decode($probe, true, 16);
         $allowed = $format === 'MP4' ? ['h264'] : ['vp8', 'vp9'];
-        if (!$codecs || count($codecs) !== count($sizes) || !preg_match('/^0,/m', $probe)) {
+        $duration = $info['format']['duration'] ?? null;
+        if (empty($info['streams']) || !is_array($info['streams']) || !is_numeric($duration) || (float) $duration <= 0) {
             $this->fail(415, self::VIDEO_ERROR);
         }
-        foreach ($codecs as $index => [, $track, $codec]) {
-            [, $id, $width, $height] = $sizes[$index];
-            if ((int) $track !== $index || $id !== $track || !in_array($codec, $allowed, true)) {
+        $seconds = max(1, min(3600, (int) ($this->actor['video_max_seconds'] ?? 600)));
+        $short = max(240, min(2160, (int) ($this->actor['video_max_height'] ?? 1080)));
+        $long = $short === 2160 ? 4096 : (int) ceil($short * 16 / 9);
+        $video = null;
+        foreach ($info['streams'] as $track) {
+            if (isset($track['duration']) && is_numeric($track['duration'])) {
+                $duration = max((float) $duration, (float) $track['duration']);
+            }
+            if (($track['codec_type'] ?? null) === 'audio') {
+                continue;
+            }
+            $codec = $track['codec_name'] ?? '';
+            $width = $track['width'] ?? 0;
+            $height = $track['height'] ?? 0;
+            if (($track['codec_type'] ?? null) !== 'video' || !in_array($codec, $allowed, true)
+                || !is_int($width) || !is_int($height) || min($width, $height) < 2) {
                 $this->fail(415, self::VIDEO_ERROR);
             }
-            if (min($width, $height) < 2 || max($width, $height) > 4096 || $width * $height > 4096 * 2160) {
-                $this->fail(415, 'Video dimensions exceed the processing limits.');
+            if (min($width, $height) > $short || max($width, $height) > $long) {
+                $this->fail(413, "Video exceeds $long × $short pixels (landscape or portrait).");
             }
+            $video ??= [$codec, $width, $height];
         }
-        return [$codecs[0][2], (int) $sizes[0][2], (int) $sizes[0][3]];
+        if ((float) $duration > $seconds) {
+            $this->fail(413, "Video exceeds $seconds seconds.");
+        }
+        return $video ?? $this->fail(415, self::VIDEO_ERROR);
     }
 
     private function processVideo(string $path): array
@@ -243,19 +281,21 @@ trait Video
         }
         try {
             // Force a demuxer, local file protocol and fixed argv. Never allow external movie references.
-            $args = [$executable, '-hide_banner', '-nostdin', '-loglevel', 'error', '-xerror',
-                '-max_alloc', '67108864', '-filter_threads', '1', '-filter_complex_threads', '1',
-                '-nofind_stream_info', '-threads', '1', '-max_streams', '16', '-protocol_whitelist', 'file',
+            $args = ['-hide_banner', '-loglevel', 'error', '-max_alloc', '67108864',
+                '-threads', '1', '-max_streams', '16', '-protocol_whitelist', 'file',
+                '-max_pixels', '8847360', '-probesize', '4194304', '-analyzeduration', '5000000',
                 '-f', $format === 'MP4' ? 'mov' : 'matroska'];
             if ($format === 'MP4') {
                 array_push($args, '-enable_drefs', '0', '-use_absolute_path', '0');
             }
-            $input = ['-i', 'file:' . $path, '-an', '-sn', '-dn', '-map_metadata', '-1', '-map_chapters', '-1'];
-            $probe = $this->runVideoCommand([...$args, ...$input, '-map', '0:V', '-c:v', 'copy',
-                '-frames:v', '1', '-f', 'framecrc'], $directory, 'frame.txt', 5);
+            $probe = $this->runVideoCommand([dirname($executable) . '/ffprobe', ...$args,
+                '-codec_whitelist', 'h264,vp8,vp9,aac,opus,vorbis,mp3', '-of', 'json',
+                '-show_entries', 'format=duration:stream=codec_type,codec_name,width,height,duration',
+                '-i', 'file:' . $path], $directory, 'probe.json', 5, true);
             [$codec, $width, $height] = $this->videoTrack($probe ?? '', $format);
-            $decode = [...$args, '-codec_whitelist', $codec, '-max_pixels', '8847360',
-                ...$input, '-map', '0:V:0', '-threads', '1'];
+            $decode = [$executable, '-nostdin', '-xerror', '-filter_threads', '1', '-filter_complex_threads', '1',
+                '-nofind_stream_info', ...$args, '-codec_whitelist', $codec, '-i', 'file:' . $path,
+                '-an', '-sn', '-dn', '-map_metadata', '-1', '-map_chapters', '-1', '-map', '0:V:0', '-threads', '1'];
             $scale = static fn(int $side): string => "scale=w='min($side,iw)':h='min($side,ih)':"
                 . 'force_original_aspect_ratio=decrease:force_divisible_by=2,setsar=1';
             $thumb = $this->runVideoCommand([...$decode, '-vf', $scale(480), '-frames:v', '1',

@@ -36,7 +36,7 @@ trait Media
         return 1;
     }
 
-    private function imageOrientation(string $raw, string $format): int
+    private function imageOrientation(string $raw, string $format, int $width, int $height, string &$srgb): int
     {
         $length = strlen($raw);
         if ($format === 'JPEG') {
@@ -56,12 +56,14 @@ trait Media
         $png = $format === 'PNG';
         $offset = $png ? 8 : 12;
         $orientation = 1;
+        $frame = false;
+        $chunks = 0;
         while ($offset + 8 <= $length) {
             $size = unpack($png ? 'N' : 'V', $raw, $offset + ($png ? 0 : 4))[1];
             $type = substr($raw, $offset + ($png ? 4 : 0), 4);
             $offset += 8;
             $next = $offset + $size + ($png ? 4 : ($size % 2));
-            if ($next > $length) {
+            if ($next > $length || ++$chunks > 65536) {
                 $this->fail(400, self::IMAGE_ERROR);
             }
             if (($png && $type === 'acTL') || (!$png && in_array($type, ['ANIM', 'ANMF'], true))) {
@@ -70,18 +72,42 @@ trait Media
             if ($type === ($png ? 'eXIf' : 'EXIF')) {
                 $orientation = $this->orientation(substr($raw, $offset, min($size, 65536)));
             }
+            // Rebuild only the standard PNG sRGB rendering intent. Arbitrary ICC
+            // profiles can themselves contain author, device and private tags.
+            if ($png && $type === 'sRGB' && $size === 1 && ord($raw[$offset]) <= 3) {
+                $chunk = 'sRGB' . $raw[$offset];
+                $srgb = pack('N', 1) . $chunk . pack('N', crc32($chunk));
+            }
+            if (!$png && ($type === 'VP8 ' || $type === 'VP8L')) {
+                // A tiny VP8X canvas must not hide an oversized compressed frame.
+                if ($frame || $size < ($type === 'VP8 ' ? 10 : 5)) {
+                    $this->fail(400, self::IMAGE_ERROR);
+                }
+                $frame = true;
+                if ($type === 'VP8 ') {
+                    $w = unpack('v', $raw, $offset + 6)[1] & 0x3fff;
+                    $h = unpack('v', $raw, $offset + 8)[1] & 0x3fff;
+                } else {
+                    $bits = unpack('V', $raw, $offset + 1)[1];
+                    $w = ($bits & 0x3fff) + 1;
+                    $h = (($bits >> 14) & 0x3fff) + 1;
+                }
+                if ($width !== $w || $height !== $h) {
+                    $this->fail(400, self::IMAGE_ERROR);
+                }
+            }
             if ($png && $type === 'IEND') {
                 return $orientation;
             }
             $offset = $next;
         }
-        if ($png) {
+        if ($png || !$frame) {
             $this->fail(400, self::IMAGE_ERROR);
         }
         return $orientation;
     }
 
-    private function processImage(string $path): array
+    private function processImage(string $path, int $maxBytes): array
     {
         $info = @getimagesize($path);
         [$format, $decode] = match ($info[2] ?? null) {
@@ -91,24 +117,71 @@ trait Media
             default => $this->fail(415, 'Use a JPEG, PNG, or WebP image'),
         };
         [$width, $height] = $info;
-        if ($width * $height > 20000000) {
-            $this->fail(413, 'Image exceeds 20 megapixels');
+        $mp = max(1, min(40, (int) ($this->actor['image_max_mp'] ?? 24)));
+        if ($width * $height > $mp * 1000000 || max($width, $height) > 16383) {
+            $this->fail(413, "Image exceeds $mp megapixels or 16,383 pixels on one side.");
         }
         if (!$width || !$height) {
             $this->fail(400, self::IMAGE_ERROR);
         }
-        if (!function_exists($decode) || !function_exists('imagepng')) {
+        $encoder = 'image' . strtolower($format);
+        if (!function_exists($decode) || !function_exists($encoder) || !function_exists('imagepng')) {
             $this->fail(503, "Image processing is unavailable. Ask an administrator to enable PHP GD with $format and PNG support.");
         }
-        // Allow headroom for GD's row pointers and thumbnail buffers before decoding.
+        // Read the bounded header data separately from the (much larger) GD buffers.
         $limit = ini_parse_quantity(ini_get('memory_limit'));
-        if ($limit > 0 && memory_get_usage(true) + $height * (4 * $width + 48) + 16777216 > $limit) {
+        if ($limit > 0 && memory_get_usage(true) + filesize($path) + 8388608 > $limit) {
             $this->fail(413, 'Image exceeds available processing memory. Try a smaller image.');
         }
-        $orientation = $this->imageOrientation((string) @file_get_contents($path), $format);
+        $raw = @file_get_contents($path);
+        if (!$raw || strlen($raw) !== filesize($path)) {
+            $this->fail(400, self::IMAGE_ERROR);
+        }
+        $srgb = '';
+        $orientation = $this->imageOrientation($raw, $format, $width, $height, $srgb);
+        unset($raw);
+        $angle = match ($orientation) {
+            5, 8 => 90, 6, 7 => -90, default => 0,
+        };
+        $surfaces = ($angle !== 0 || $format === 'WEBP') ? 2 : 1;
+        $needed = $surfaces * (4 * $width * $height + 64 * max($width, $height)) + 16777216;
+        if ($limit > 0 && memory_get_usage(true) + $needed > $limit) {
+            $this->fail(413, 'Image exceeds available processing memory. Try a smaller image.');
+        }
         $source = @$decode($path);
         if (!$source || imagesx($source) !== $width || imagesy($source) !== $height) {
             $this->fail(400, self::IMAGE_ERROR);
+        }
+        imagealphablending($source, false);
+        if (in_array($orientation, [2, 5, 7], true)) {
+            imageflip($source, IMG_FLIP_HORIZONTAL);
+        } elseif ($orientation === 3) {
+            imageflip($source, IMG_FLIP_BOTH);
+        } elseif ($orientation === 4) {
+            imageflip($source, IMG_FLIP_VERTICAL);
+        }
+        if ($angle !== 0) {
+            $source = @imagerotate($source, $angle, 0);
+            if (!$source) {
+                $this->fail(400, self::IMAGE_ERROR);
+            }
+            [$width, $height] = [$height, $width];
+        }
+        imagesavealpha($source, true);
+        // tmpfile closes and unlinks with the last reference, including exceptions.
+        $original = @tmpfile();
+        if (!$original) {
+            $this->fail(507, self::STORAGE_LOW);
+        }
+        $quality = max(60, min(100, (int) ($this->actor['image_quality'] ?? 92)));
+        $ok = @$encoder($source, $original, $format === 'PNG' ? 6 : $quality);
+        $size = ftell($original) + strlen($srgb);
+        if (!$ok || !fflush($original) || !rewind($original)
+            || array_slice(@getimagesizefromstring(fread($original, 65536)) ?: [], 0, 3) !== [$width, $height, $info[2]]) {
+            $this->fail(400, self::IMAGE_ERROR);
+        }
+        if ($size > $maxBytes) {
+            $this->fail(413, 'Re-encoded image exceeds the upload limit. Try a smaller image.');
         }
         $scale = min(1, 480 / max($width, $height));
         $w = max(1, (int) round($width * $scale));
@@ -117,20 +190,6 @@ trait Media
         imagealphablending($image, false);
         imagecopyresampled($image, $source, 0, 0, 0, 0, $w, $h, $width, $height);
         unset($source);
-        if (in_array($orientation, [2, 5, 7], true)) {
-            imageflip($image, IMG_FLIP_HORIZONTAL);
-        } elseif ($orientation === 4) {
-            imageflip($image, IMG_FLIP_VERTICAL);
-        }
-        $angle = match ($orientation) {
-            3 => 180, 5, 8 => 90, 6, 7 => -90, default => 0,
-        };
-        if ($angle !== 0) {
-            $image = imagerotate($image, $angle, 0);
-            if (abs($angle) === 90) {
-                [$width, $height] = [$height, $width];
-            }
-        }
         imagesavealpha($image, true);
         $thumbSuffix = 'thumb.png';
         ob_start();
@@ -151,7 +210,7 @@ trait Media
         } finally {
             ob_end_clean();
         }
-        return compact('format', 'width', 'height', 'thumb', 'thumbSuffix');
+        return compact('format', 'width', 'height', 'thumb', 'thumbSuffix', 'original', 'size', 'srgb');
     }
 
     private function requireStorage(int $bytes): void
@@ -165,33 +224,47 @@ trait Media
     {
         $kind = $data['kind'] ?? 'image';
         if ($kind === 'link') {
+            if (!($this->actor['external_links'] ?? true)) {
+                $this->fail(403, 'External video links are disabled.');
+            }
             $link = $this->videoLink($this->text($data, 'url', 2048, true));
             return ['link' => $link, 'digest' => hash('sha256', "gallery-link\0" . $link['url']),
                 'format' => 'PNG', 'width' => 0, 'height' => 0];
         }
-        if (!in_array($kind, ['image', 'video'], true)) {
-            $this->fail(400, 'Invalid media kind');
-        }
-        if (!$path || is_link($path) || !is_file($path) || !($path = realpath($path)) || !($size = filesize($path))) {
-            $this->fail(400, 'Choose a non-empty media file');
-        }
+        [$path, $size, $limit] = $this->uploadFile($kind, $path);
         $video = $kind === 'video';
-        $limit = $video ? min(90, $this->actor['video_max_mib']) : 10;
-        if ($size > $limit * 1048576) {
-            $this->fail(413, "The file exceeds the $limit MiB limit.");
+        $retain = !$video && !empty($this->actor['retain_originals']);
+        $this->requireStorage($video ? $size + 4 * 1048576 : $limit * 1048576 + ($retain ? $size : 0));
+        if ($video || $retain) {
+            $digest = hash_file('sha256', $path);
+            if (!$digest) {
+                $this->fail(400, 'Could not read the uploaded file');
+            }
+            if ($video) {
+                return $this->processVideo($path) + ['digest' => $digest, 'original' => $path, 'size' => $size];
+            }
         }
-        $this->requireStorage($size + ($video ? 4 * 1048576 : 0));
-        $media = $video ? $this->processVideo($path) : $this->processImage($path);
-        $digest = hash_file('sha256', $path);
-        if (!$digest) {
-            $this->fail(400, 'Could not read the uploaded file');
+        $media = $this->processImage($path, $limit * 1048576);
+        // Separate sanitized images from legacy raw digests and private archives.
+        // When keeping the source, two pixel-identical uploads may have different metadata.
+        $hash = hash_init('sha256');
+        hash_update($hash, "gallery-sanitized-v1\0" . ($retain ? $digest : '') . "\0" . $media['srgb']);
+        if (!rewind($media['original']) || hash_update_stream($hash, $media['original']) !== $media['size'] - strlen($media['srgb'])) {
+            $this->fail(507, self::STORAGE_LOW);
         }
-        return $media + ['digest' => $digest, 'original' => $path, 'size' => $size];
+        $media['digest'] = hash_final($hash);
+        if ($retain) {
+            $media += ['raw' => $path, 'rawSize' => $size];
+        }
+        return $media;
     }
 
     // Write beside the destination, then atomically publish the complete file under the SQLite writer lock.
-    private function storeBlob(string $path, string $content, ?int $fileSize): bool
+    private function storeBlob(string $path, mixed $content, ?int $fileSize, string $srgb = ''): bool
     {
+        if (is_link($path)) {
+            $this->fail(503, 'Unsafe gallery storage path.');
+        }
         if (is_file($path)) {
             return false;
         }
@@ -205,7 +278,20 @@ trait Media
             $this->fail(507, self::STORAGE_LOW);
         }
         try {
-            if ($fileSize !== null) {
+            if (is_resource($content)) {
+                if (!rewind($content)) {
+                    $this->fail(507, self::STORAGE_LOW);
+                }
+                $written = 0;
+                if ($srgb !== '') {
+                    // A PNG's signature and mandatory IHDR occupy exactly 33 bytes.
+                    if (@stream_copy_to_stream($content, $out, 33) !== 33 || @fwrite($out, $srgb) !== strlen($srgb)) {
+                        $this->fail(507, self::STORAGE_LOW);
+                    }
+                    $written = 33 + strlen($srgb);
+                }
+                $written += @stream_copy_to_stream($content, $out);
+            } elseif ($fileSize !== null) {
                 $source = @fopen($content, 'rb');
                 if (!$source) {
                     $this->fail(400, 'Could not read the uploaded file');
@@ -236,11 +322,8 @@ trait Media
         }
     }
 
-    public function upload(array $data, ?string $tmpPath): array
+    private function storeUpload(array $data, ?string $tmpPath): array
     {
-        if (!$this->actor['member']) {
-            $this->fail(403, 'Member access required');
-        }
         $title = $this->text($data, 'title', 255, true);
         $description = $this->text($data, 'description', 2000);
         $this->visibilityMode($data, $this->destination($this->albumIndex(), $data));
@@ -271,16 +354,23 @@ trait Media
                 if (array_key_exists('tags', $data)) {
                     $this->assignTags($id, $data['tags']);
                 }
-                $this->requireStorage(($media['size'] ?? 0) + strlen($media['thumb'] ?? '') + strlen($media['preview'] ?? ''));
-                $suffixes = ['original' => 'original', 'thumb' => $media['thumbSuffix'] ?? 'thumb.png', 'preview' => 'preview.mp4'];
+                $this->requireStorage(($media['size'] ?? 0) + ($media['rawSize'] ?? 0)
+                    + strlen($media['thumb'] ?? '') + strlen($media['preview'] ?? ''));
+                $suffixes = ['original' => 'original', 'thumb' => $media['thumbSuffix'] ?? 'thumb.png',
+                    'preview' => 'preview.mp4', 'raw' => 'raw'];
                 foreach ($suffixes as $key => $suffix) {
                     if (isset($media[$key])) {
                         $path = $this->blobPath($media['digest'], $suffix);
-                        if ($this->storeBlob($path, $media[$key], $key === 'original' ? $media['size'] : null)) {
+                        $size = match ($key) {
+                            'original' => $media['size'], 'raw' => $media['rawSize'], default => null,
+                        };
+                        if ($this->storeBlob($path, $media[$key], $size, $key === 'original' ? ($media['srgb'] ?? '') : '')) {
                             $created[] = $path;
                         }
                     }
                 }
+                $this->accountUpload($id, $media);
+                $this->audit('Upload', $id, ($data['kind'] ?? 'image') . " · $visibility · $status");
                 return ['item' => $this->itemData($this->placementRow($id, $album['id']), $index)];
             });
         } catch (\Throwable $failure) {
@@ -299,6 +389,10 @@ trait Media
                 }
             }
             throw $failure;
+        } finally {
+            if (is_resource($media['original'] ?? null)) {
+                fclose($media['original']);
+            }
         }
     }
 

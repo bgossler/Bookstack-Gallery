@@ -243,9 +243,10 @@ trait AlbumBin
             if (!$primary) {
                 $primary = $fallback;
                 $this->run("INSERT INTO item_placements (item_id, album_id, visibility_mode, visibility, status,
-                    rejection_reason, reviewer_id, reviewed_at, is_primary) VALUES (?, 'unsorted', ?, ?, ?, ?, ?, ?, 1)",
+                    rejection_reason, submitter_id, reviewer_id, reviewed_at, is_primary)
+                    VALUES (?, 'unsorted', ?, ?, ?, ?, ?, ?, ?, 1)",
                     [$id, $primary['visibility'], $primary['visibility'], $primary['status'], $primary['rejection_reason'],
-                        $primary['reviewer_id'], $primary['reviewed_at']]);
+                        $primary['submitter_id'], $primary['reviewer_id'], $primary['reviewed_at']]);
             } elseif (!$primary['is_primary']) {
                 $this->run('UPDATE item_placements SET is_primary = 1 WHERE item_id = ? AND album_id = ?',
                     [$id, $primary['album_id']]);
@@ -360,6 +361,9 @@ trait AlbumBin
         $due = $this->all('SELECT id FROM recycled_album_roots WHERE expires_at <= ? ORDER BY expires_at, id', [$this->now()]);
         if ($due) {
             $this->albumPurge(array_column($due, 'id'));
+            foreach ($due as $album) {
+                $this->audit('Automatic expiry', $album['id'], 'Album permanently deleted', true);
+            }
         }
     }
 }

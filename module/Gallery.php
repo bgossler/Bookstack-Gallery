@@ -10,63 +10,36 @@ use BookStackGallery\Media\Embedded\Engine;
 use BookStackGallery\Media\Embedded\GalleryError;
 use Throwable;
 
+require_once __DIR__ . '/Settings.php';
+
 final class Gallery
 {
+    use Settings;
+
     private const SYSTEM_KEY = 'media-gallery-embedded';
     private const ROLE_KEY = 'media-gallery-role-map';
-    private const ROLE_GROUPS = ['member', 'manager', 'publish', 'create_album', 'create_subalbum', 'delete_album', 'gallery_admin'];
-    private const RECOVERY_DEFAULTS = ['grace_hours' => 24, 'retention_days' => 10, 'warning_hours' => 48];
-    private const MAX_BYTES = 10485760;
-    private const PROVIDERS = ['youtube', 'vimeo', 'twitch', 'medal', 'streamable'];
-    private const VIDEO_DEFAULTS = ['video_providers' => self::PROVIDERS, 'video_max_mib' => 64];
-    private const SETTINGS_SECTIONS = [
-        'access' => ['member', 'publish', 'manager'],
-        'albums' => ['create_album', 'create_subalbum', 'delete_album'],
-        'videos' => ['video_max_mib', 'video_providers'],
-        'recovery' => ['grace_hours', 'retention_days', 'warning_hours'],
-    ];
     private const HEADERS = [
         'Cache-Control' => 'private, no-store',
         'X-Content-Type-Options' => 'nosniff',
         'Cross-Origin-Resource-Policy' => 'same-origin',
     ];
 
-    private function roleMap(): array
-    {
-        $map = json_decode((string) setting(self::ROLE_KEY, '{}'), true);
-        $roles = [];
-        foreach (self::ROLE_GROUPS as $key) {
-            $roles[$key] = is_array($map[$key] ?? null) ? $map[$key] : [];
-        }
-        foreach (self::RECOVERY_DEFAULTS as $key => $default) {
-            $roles[$key] = is_int($map[$key] ?? null) ? $map[$key] : $default;
-        }
-        return $roles + array_intersect_key(is_array($map) ? $map : [], self::VIDEO_DEFAULTS) + self::VIDEO_DEFAULTS;
-    }
-
     private function actor(): array
     {
         $user = user();
+        $map = $this->roleMap();
+        $options = array_diff_key($map, array_flip(self::ROLE_GROUPS));
         if ($user->isGuest()) {
             return ['id' => 0, 'name' => '', 'member' => false, 'manager' => false, 'publish' => false,
                 'admin' => false, 'roles' => [], 'create_album' => false, 'create_subalbum' => false,
-                'delete_album' => false] + self::RECOVERY_DEFAULTS;
+                'delete_album' => false, 'site_admin' => false] + $options;
         }
-        $map = $this->roleMap();
         $ids = array_map('intval', $user->roles->pluck('id')->all());
-        $siteAdmin = $user->hasSystemRole('admin');
-        $admin = $siteAdmin || (bool) array_intersect($map['gallery_admin'], $ids);
-        $member = $admin || (bool) array_intersect($map['member'], $ids);
-
-        return [
-            'id' => (int) $user->id, 'name' => (string) $user->name, 'member' => $member,
-            'manager' => $member && (bool) array_intersect($map['manager'], $ids),
-            'publish' => $member && (bool) array_intersect($map['publish'], $ids),
-            'admin' => $admin, 'site_admin' => $siteAdmin, 'roles' => $member ? $ids : [],
-            'create_album' => $admin || ($member && (bool) array_intersect($map['create_album'], $ids)),
-            'create_subalbum' => $admin || ($member && (bool) array_intersect($map['create_subalbum'], $ids)),
-            'delete_album' => $admin || ($member && (bool) array_intersect($map['delete_album'], $ids)),
-        ] + array_intersect_key($map, self::RECOVERY_DEFAULTS + self::VIDEO_DEFAULTS);
+        $rights = $this->effectiveRights($map, $ids, $user->hasSystemRole('admin'));
+        $rights['admin'] = $rights['gallery_admin'];
+        unset($rights['gallery_admin']);
+        return ['id' => (int) $user->id, 'name' => (string) $user->name,
+            'roles' => $rights['member'] ? $ids : []] + $rights + $options;
     }
 
     public function index()
@@ -81,13 +54,18 @@ final class Gallery
     public function settingsPage()
     {
         $actor = $this->actor();
-        abort_unless($actor['admin'], 403);
+        if (!$actor['admin']) {
+            return $this->denied($actor, 'Gallery settings');
+        }
 
         return $this->page('media-gallery-settings', 'Gallery Settings', $actor);
     }
 
     private function page(string $view, string $title, array $actor)
     {
+        // Leave server-only policy and operational thresholds out of the page data.
+        $actor = array_diff_key($actor, array_flip([...self::SECTIONS['limits'], ...self::SECTIONS['security'],
+            'retain_originals', 'image_quality']));
         return response()->view($view, [
             'pageTitle' => $title, 'actor' => $actor,
             'jsVersion' => substr(hash_file('sha256', __DIR__.'/assets/gallery.js'), 0, 24),
@@ -112,12 +90,13 @@ final class Gallery
         return response()->json(['error' => $message], $status, self::HEADERS);
     }
 
-    private function roles(): array
+    private function roles(?int $defaultRole = null): array
     {
         return Role::query()->orderBy('display_name')->get()
             ->reject(fn ($r) => $r->system_name === 'public')
             ->map(fn ($r) => ['id' => (int) $r->id, 'name' => $r->display_name,
-                'is_admin' => $r->system_name === 'admin'])->values()->all();
+                'is_admin' => $r->system_name === 'admin'] +
+                ($defaultRole === null ? [] : ['is_default' => $defaultRole === (int) $r->id]))->values()->all();
     }
 
     private function eligibleUsers(): array
@@ -165,82 +144,6 @@ final class Gallery
         return true;
     }
 
-    public function settings(Request $request)
-    {
-        $actor = $this->actor();
-        if (!$actor['admin']) {
-            return $this->error('Gallery settings require a gallery administrator.');
-        }
-        $roles = $this->roles();
-        $valid = array_column($roles, 'id');
-        $map = $this->roleMap();
-        if ($request->isMethod('POST')) {
-            // The settings tab sends one section.
-            $input = $request->only(array_keys($map));
-            $roleKeys = self::ROLE_GROUPS;
-            if ($request->has('section')) {
-                $section = $request->input('section');
-                if (!is_string($section) || !isset(self::SETTINGS_SECTIONS[$section])) {
-                    return $this->error('Unknown gallery settings section.', 422);
-                }
-                $keys = self::SETTINGS_SECTIONS[$section];
-                if ($section === 'access' && array_key_exists('gallery_admin', $input)) {
-                    $keys[] = 'gallery_admin';
-                }
-                if (array_diff($keys, array_keys($input))) {
-                    return $this->error('Some settings are missing. Reload the page and try again.', 422);
-                }
-                $input = array_intersect_key($input, array_flip($keys));
-                $roleKeys = array_intersect(self::ROLE_GROUPS, $keys);
-            }
-            foreach ($roleKeys as $key) {
-                if (in_array($key, ['delete_album', 'gallery_admin'], true) && !array_key_exists($key, $input)) {
-                    continue;
-                }
-                if ($key === 'gallery_admin' && !$actor['site_admin']) {
-                    return $this->error('Only BookStack administrators can delegate gallery administration.');
-                }
-                $ids = $input[$key] ?? null;
-                if (!$this->validIds($ids, $valid)) {
-                    return $this->error('Choose a valid list of roles.', 422);
-                }
-                $map[$key] = array_values(array_unique($ids));
-            }
-            $input += $map;
-            foreach (array_keys(self::RECOVERY_DEFAULTS) as $key) {
-                $value = $input[$key];
-                if (!is_int($value)) {
-                    return $this->error('Enter whole numbers for the recovery periods.', 422);
-                }
-                $map[$key] = $value;
-            }
-            if ($map['grace_hours'] < 0 || $map['grace_hours'] > 8760
-                || $map['retention_days'] < 1 || $map['retention_days'] > 365) {
-                return $this->error('Use 0–8760 hours for uploader deletion and 1–365 days for recovery.', 422);
-            }
-            if ($map['warning_hours'] < 0 || $map['warning_hours'] >= 24 * $map['retention_days']) {
-                return $this->error('Set the warning period shorter than recovery or enter 0 to disable it.', 422);
-            }
-            $providers = $input['video_providers'];
-            $limit = $input['video_max_mib'];
-            if (!is_int($limit) || $limit < 1 || $limit > 90) {
-                return $this->error('Choose a video size from 1 to 90 MiB.', 422);
-            }
-            if (!is_array($providers) || !array_is_list($providers)
-                || count($providers) > count(self::PROVIDERS)
-                || array_filter($providers, static fn ($p) => !in_array($p, self::PROVIDERS, true))) {
-                return $this->error('Choose supported video providers.', 422);
-            }
-            $map['video_providers'] = array_values(array_intersect(self::PROVIDERS, $providers));
-            $map['video_max_mib'] = $limit;
-            setting()->put(self::ROLE_KEY, json_encode($map, JSON_THROW_ON_ERROR));
-        }
-        foreach (self::ROLE_GROUPS as $key) {
-            $map[$key] = array_values(array_intersect($map[$key], $valid));
-        }
-        return response()->json(['roles' => $roles] + $map, 200, self::HEADERS);
-    }
-
     public function recovery()
     {
         $actor = $this->actor();
@@ -259,13 +162,13 @@ final class Gallery
         }
         if ($section === 'albums') {
             if ($action === 'purge' && !$actor['admin']) {
-                return $this->error('Permanent album removal requires an administrator.');
+                return $this->denied($actor, 'Album removal');
             }
             $fields = ['action', 'operation', 'destination', 'inherit', 'token'];
         } else {
             if (in_array($action, ['approve', 'deny', 'protect', 'unprotect'], true)
                 && !$actor['admin'] && !$actor['manager']) {
-                return $this->error('Media manager permission is required.');
+                return $this->denied($actor, 'Media removal');
             }
             $fields = ['action', 'reason', 'album'];
         }
@@ -289,7 +192,7 @@ final class Gallery
     {
         $actor = $this->actor();
         if (!$actor['member'] || ($section === 'tags' && !$actor['admin'])) {
-            return $this->error('You do not have permission for that action.');
+            return $this->denied($actor, 'Update ' . $section);
         }
         $fields = $section === 'tags'
             ? ['action', 'name', 'description', 'kind', 'color', 'id', 'target_id', 'aliases', 'roles']
@@ -322,7 +225,7 @@ final class Gallery
             return $this->error('Unknown gallery section.', 400);
         }
         if (($scope === 'review' && !$actor['publish']) || ($scope === 'mine' && !$actor['member'])) {
-            return $this->error('This gallery section is unavailable.');
+            return $this->denied($actor, 'Gallery ' . $scope);
         }
         $query = $request->query('q', '');
         if (!is_string($query) || mb_strlen($query) > 200) {
@@ -360,6 +263,9 @@ final class Gallery
         $kind = $url !== null ? 'link' : ($video !== null ? 'video' : 'image');
         $file = $image ?? $video;
         if ($kind === 'link') {
+            if (!$actor['external_links']) {
+                return $this->error('New video links are disabled.', 403);
+            }
             if (!is_string($url) || $url === '' || strlen($url) > 2048) {
                 return $this->error('Enter a video URL up to 2,048 characters.', 422);
             }
@@ -367,7 +273,7 @@ final class Gallery
             if (!$file instanceof \Illuminate\Http\UploadedFile || !$file->isValid()) {
                 return $this->error('The media upload failed. Check the file size.', 422);
             }
-            $limit = $kind === 'video' ? $actor['video_max_mib'] * 1048576 : self::MAX_BYTES;
+            $limit = ($kind === 'video' ? $actor['video_max_mib'] : $actor['image_max_mib']) * 1048576;
             if ($file->getSize() > $limit) {
                 return $this->error('The file exceeds the ' . ($limit / 1048576) . ' MiB limit.', 413);
             }
@@ -402,7 +308,7 @@ final class Gallery
     {
         $actor = $this->actor();
         if (!$actor['member'] || ($action === 'decision' && !$actor['publish'])) {
-            return $this->error('You do not have permission for that action.');
+            return $this->denied($actor, 'Media ' . $action);
         }
         $input = $request->only(match ($action) {
             'decision' => ['album', 'action', 'reason'],
@@ -465,11 +371,14 @@ final class Gallery
         $existing = is_file($file);
         $dir = is_dir($path) ? $path : dirname($path);
         $sqlite = extension_loaded('pdo_sqlite');
-        $gd = function_exists('imagecreatefromjpeg') && function_exists('imagecreatefrompng') && function_exists('imagepng');
+        $gd = function_exists('imagecreatefromjpeg') && function_exists('imagecreatefrompng')
+            && function_exists('imagepng') && function_exists('imagejpeg');
         $free = @disk_free_space($dir);
+        $total = @disk_total_space($dir);
         $limits = array_filter(array_map(static fn ($key) => ini_parse_quantity(ini_get($key)),
             ['upload_max_filesize', 'post_max_size']), static fn ($n) => $n > 0);
         $manifest = json_decode(file_get_contents(__DIR__.'/bookstack-module.json'), true, 8, JSON_THROW_ON_ERROR);
+        $recentBlocks = 0;
         $error = match (true) {
             !$sqlite => 'The BookStack PHP runtime needs PDO SQLite (pdo_sqlite).',
             !$gd => 'The BookStack PHP runtime needs GD with JPEG and PNG support.',
@@ -487,6 +396,11 @@ final class Gallery
                     $error = 'The catalog requires a newer gallery module.';
                 } elseif (!$db->query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='items'")->fetchColumn()) {
                     $error = 'This file is not a gallery catalog. Check the backup before resuming.';
+                } elseif ($version >= 3) {
+                    $recent = $db->prepare("SELECT count(*) FROM gallery_activity WHERE created_at >= ?
+                        AND action IN ('Access denied', 'Upload blocked')");
+                    $recent->execute([gmdate('Y-m-d\TH:i:s.000000+00:00', time() - 3600)]);
+                    $recentBlocks = (int) $recent->fetchColumn();
                 }
             } catch (Throwable $e) {
                 $error = 'The gallery catalog could not be read. Check storage and restore the backup if needed.';
@@ -497,6 +411,9 @@ final class Gallery
             'can_enable' => $error === null, 'error' => $error, 'version' => $manifest['version'],
             'schema' => Engine::SCHEMA, 'path' => $path, 'sqlite' => $sqlite, 'gd' => $gd,
             'ffmpeg' => Engine::ffmpegPath() !== null,
+            'scanner' => Engine::scannerAvailable(),
+            'recent_blocks' => $recentBlocks,
+            'total_mib' => $total === false ? null : (int) floor($total / 1048576),
             'free_mib' => $free === false ? null : (int) floor($free / 1048576),
             'upload_mib' => $limits ? intdiv(min($limits), 1048576) : null,
         ];
@@ -505,12 +422,17 @@ final class Gallery
     public function system(Request $request)
     {
         $actor = $this->actor();
-        if (!$actor['admin']) {
-            return $this->error('Gallery setup requires a gallery administrator.');
+        if (!$actor['admin'] || ($request->isMethod('POST') && !$actor['site_admin'])) {
+            return $this->denied($actor, 'System settings');
+        }
+        if (!$actor['site_admin']) {
+            return response()->json(['enabled' => self::active(), 'initialized' => setting(self::SYSTEM_KEY, '') !== '',
+                'existing' => is_file($this->storage() . '/gallery.sqlite3')], 200, self::HEADERS);
         }
         try {
             if ($request->isMethod('POST')) {
                 $action = $request->input('action');
+                $previous = setting(self::SYSTEM_KEY, '');
                 if ($action === 'enable') {
                     $status = $this->diagnostics();
                     if (!$status['can_enable']) {
@@ -523,6 +445,7 @@ final class Gallery
                 } else {
                     return $this->error('Unknown or unavailable gallery action.', 422);
                 }
+                $this->recordSettings($actor, 'system', ['state' => $previous], ['state' => setting(self::SYSTEM_KEY, '')]);
             }
             return response()->json($this->diagnostics(), 200, self::HEADERS);
         } catch (GalleryError $e) {
@@ -554,6 +477,13 @@ final class Gallery
             $created = $data !== null && $id === null && in_array($section, ['items', 'albums'], true);
             return response()->json($result, $created ? 201 : 200, self::HEADERS);
         } catch (GalleryError $e) {
+            if (isset($engine) && $data !== null && in_array($e->getCode(), [403, 415, 429, 503, 507], true)) {
+                try {
+                    $engine->auditDenial($section, $e->getCode());
+                } catch (Throwable $logError) {
+                    report($logError);
+                }
+            }
             return $this->error($e->getMessage(), $e->getCode());
         } catch (Throwable $e) {
             report($e);

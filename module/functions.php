@@ -19,6 +19,9 @@ Theme::listen(ThemeEvents::ROUTES_REGISTER_WEB_AUTH, static function (Router $ro
         $router->match(['get', 'post'], 'system', [Gallery::class, 'system']);
         $router->get('settings', [Gallery::class, 'settings']);
         $router->post('settings', [Gallery::class, 'settings']);
+        $router->get('permissions', [Gallery::class, 'permissions']);
+        $router->get('activity', [Gallery::class, 'activity']);
+        $router->get('usage', [Gallery::class, 'usage']);
         $router->get('directory', [Gallery::class, 'directory']);
         $router->get('recovery', [Gallery::class, 'recovery']);
         $router->post('{section}/{id}/lifecycle', [Gallery::class, 'lifecycle'])

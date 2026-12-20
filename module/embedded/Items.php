@@ -59,6 +59,7 @@ trait Items
             'contributor_id' => $row['owner_id'],
             'tags' => $tags ?? ($this->tagsForPage([$row['id']])[$row['id']] ?? []),
             'can_manage' => $this->itemManageable($row, $index),
+            'can_approve' => $this->canApprove($row),
             'can_place' => $this->itemMayReuse($index, $related),
             'can_tag' => $this->itemMayTag($index, $related),
             'has_preview' => (bool) $row['has_preview'],
@@ -81,7 +82,20 @@ trait Items
 
     private function statusFor(string $visibility): string
     {
-        return $visibility === 'member' ? 'member' : ($this->actor['publish'] ? 'published' : 'pending');
+        if ($visibility === 'member') {
+            return 'member';
+        }
+        return $this->actor['publish'] && !($this->actor['independent_approval'] ?? false) ? 'published' : 'pending';
+    }
+
+    private function canApprove(array $row): bool
+    {
+        if ($row['status'] !== 'pending' || !$this->actor['publish']) {
+            return false;
+        }
+        // Older catalogs only recorded the uploader, not the requester of each placement.
+        return !($this->actor['independent_approval'] ?? false) || ($this->actor['id'] !== $row['owner_id']
+            && $this->actor['id'] !== ($row['submitter_id'] ?? $row['owner_id']));
     }
 
     private function itemNumber(array $params, string $key, int $default, int $min, int $max): int
@@ -301,6 +315,7 @@ trait Items
                 $this->fail(403, 'Photo publishing request permission required');
             }
             $status = $this->statusFor($visibility);
+            $submitter = $visibility === 'public' ? $this->actor['id'] : null;
             $decided = $status === 'published';
         } else {
             if ($row['status'] !== 'pending') {
@@ -308,6 +323,9 @@ trait Items
             }
             $decision = $data['action'] ?? null;
             if ($decision === 'approve') {
+                if (!$this->canApprove($row)) {
+                    $this->fail(403, 'Approval requires a publisher who did not upload or submit this item.');
+                }
                 $mode = $row['visibility_mode'];
                 $status = 'published';
                 $visibility = 'public';
@@ -318,11 +336,12 @@ trait Items
             } else {
                 $this->fail(400, 'Invalid review decision');
             }
+            $submitter = $row['submitter_id'];
             $decided = true;
         }
         $this->run('UPDATE item_placements SET status = ?, visibility = ?, visibility_mode = ?,
-            rejection_reason = ?, reviewer_id = ?, reviewed_at = ? WHERE item_id = ? AND album_id = ?',
-            [$status, $visibility, $mode, $reason, $decided ? $this->actor['id'] : null,
+            rejection_reason = ?, submitter_id = ?, reviewer_id = ?, reviewed_at = ? WHERE item_id = ? AND album_id = ?',
+            [$status, $visibility, $mode, $reason, $submitter, $decided ? $this->actor['id'] : null,
                 $decided ? $this->now() : null, $id, $album['id']]);
         if ($row['is_primary']) {
             $this->run('UPDATE items SET status = ?, visibility = ?, rejection_reason = ? WHERE id = ?',

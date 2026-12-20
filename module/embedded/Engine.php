@@ -7,7 +7,7 @@ use PDO;
 use PDOStatement;
 use Throwable;
 
-foreach (['Albums', 'AlbumBin', 'Lifecycle', 'Items', 'Tags', 'Media', 'Video'] as $trait) {
+foreach (['Albums', 'AlbumBin', 'Lifecycle', 'Items', 'Tags', 'Media', 'Video', 'Resources', 'Activity'] as $trait) {
     require_once __DIR__ . "/$trait.php";
 }
 
@@ -15,14 +15,14 @@ final class GalleryError extends \RuntimeException {}
 
 final class Engine
 {
-    use Albums, AlbumBin, Lifecycle, Items, Tags, Media, Video;
+    use Albums, AlbumBin, Lifecycle, Items, Tags, Media, Video, Resources, Activity;
 
-    public const SCHEMA = 2;
+    public const SCHEMA = 4;
     public const DATABASE = 'gallery.sqlite3';
     private const PLACEMENT_SELECT = <<<'SQL'
 SELECT i.id, i.digest, i.format, i.width, i.height, i.title, i.description,
                             i.owner_id, i.author, i.created_at, p.album_id, p.visibility_mode,
-                            p.visibility, p.status, p.rejection_reason, p.is_primary,
+                            p.visibility, p.status, p.rejection_reason, p.is_primary, p.submitter_id,
                             a.name AS album_name, a.visibility AS album_visibility,
                             m.source_album_id, m.protected, m.requested_at,
                             COALESCE(v.kind, 'image') AS kind, v.format AS video_format,
@@ -105,6 +105,17 @@ SQL;
                     WHERE item_id NOT IN (SELECT item_id FROM media_lifecycle WHERE recycled_at IS NOT NULL AND item_id IS NOT NULL)
                     AND album_id NOT IN (SELECT album_id FROM recycled_albums WHERE album_id IS NOT NULL);
                 PRAGMA user_version=2");
+        }
+        if ($this->version() === 2) {
+            $this->installActivity();
+            $this->installResources();
+            $this->db->exec('PRAGMA user_version=3');
+        }
+        if ($this->version() === 3) {
+            if (!in_array('submitter_id', array_column($this->all('PRAGMA table_info(item_placements)'), 'name'), true)) {
+                $this->db->exec('ALTER TABLE item_placements ADD COLUMN submitter_id INTEGER');
+            }
+            $this->db->exec('PRAGMA user_version=4');
         }
     }
 
@@ -203,7 +214,7 @@ SQL;
 
     private function blobPath(string $digest, string $suffix): string
     {
-        if (!preg_match('/^[a-f0-9]{64}$/D', $digest) || !in_array($suffix, ['original', 'thumb.png', 'thumb.webp', 'preview.mp4'], true)) {
+        if (!preg_match('/^[a-f0-9]{64}$/D', $digest) || !in_array($suffix, ['original', 'raw', 'thumb.png', 'thumb.webp', 'preview.mp4'], true)) {
             $this->fail(404, 'Media file not found');
         }
         return "$this->root/blobs/$digest.$suffix";
@@ -221,6 +232,7 @@ SQL;
 
     public function housekeeping(): void
     {
+        $this->trimActivity();
         $now = $this->now();
         if ($this->one('SELECT 1 FROM recycled_album_roots WHERE expires_at <= ? LIMIT 1', [$now])
             || $this->one('SELECT 1 FROM media_lifecycle WHERE recycled_at IS NOT NULL AND expires_at <= ? LIMIT 1', [$now])) {
@@ -246,12 +258,37 @@ SQL;
         };
     }
 
+    public function upload(array $data, ?string $tmpPath): array
+    {
+        if (!$this->actor['member']) {
+            $this->fail(403, 'Gallery membership required');
+        }
+        return $this->guardedUpload($data, $tmpPath, fn () => $this->storeUpload($data, $tmpPath));
+    }
+
     public function change(string $section, ?string $id, ?string $action, array $data): array
     {
         if (!$this->actor['member']) {
             $this->fail(403, 'Gallery membership required');
         }
-        return $this->write(fn () => match ($section) {
+        return $this->write(function () use ($section, $id, $action, $data) {
+            $old = null;
+            if ($section === 'albums' && $id && $action === null) {
+                $old = $this->one('SELECT visibility, contribution FROM albums WHERE id = ?', [$id]);
+            } elseif ($section === 'items' && in_array($action, ['decision', 'visibility'], true)
+                && is_string($data['album'] ?? 'unsorted')) {
+                $old = $this->one('SELECT visibility, status FROM item_placements WHERE item_id=? AND album_id=?',
+                    [$id, $data['album'] ?? 'unsorted']);
+            }
+            $result = $this->applyChange($section, $id, $action, $data);
+            $this->auditChange($section, $id, $action, $data, $result, $old);
+            return $result;
+        });
+    }
+
+    private function applyChange(string $section, ?string $id, ?string $action, array $data): array
+    {
+        return match ($section) {
             'albums' => $action === 'lifecycle' ? $this->mutateAlbumBin($id, $data)
                 : ['album' => $this->mutateAlbum($id, $data)],
             'tags' => $this->manageTag($data),
@@ -263,6 +300,6 @@ SQL;
                 default => $this->fail(404, 'Unknown gallery action'),
             },
             default => $this->fail(404, 'Unknown gallery section'),
-        });
+        };
     }
 }
