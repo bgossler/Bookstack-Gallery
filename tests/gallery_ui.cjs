@@ -6,7 +6,7 @@ const { chromium } = require('playwright');
 
 const assets = path.join(__dirname, '../module/assets');
 const origin = 'https://gallery.test';
-const roles = [{ id: 1, name: 'Admins', is_admin: true }, { id: 2, name: 'Editors' },
+const roles = [{ id: 1, name: 'Site operators', is_admin: true }, { id: 2, name: 'Editors' },
     { id: 3, name: 'Readers', is_default: true }];
 const defaults = {
     roles, member: [2], publish: [], manager: [], gallery_admin: [], create_album: [], create_subalbum: [], delete_album: [],
@@ -26,28 +26,19 @@ const video = {
 };
 const problems = [];
 
-async function open(browser, actor, mode = 'settings', item = video) {
+async function open(browser, actor, mode = 'settings', item = video, initialSystem = {}) {
     const page = await browser.newPage({ serviceWorkers: 'block' });
     page.setDefaultTimeout(5000);
     page.on('pageerror', error => problems.push(error.message));
     const requests = [], posts = [], remote = [];
     const settings = actor.site_admin ? { ...defaults } : { roles };
-    const system = { enabled: true, initialized: true, scanner: true, ffmpeg: true, free_mib: 8000, total_mib: 20000, recent_blocks: 4 };
+    const system = { enabled: true, initialized: true, existing: true, can_enable: true, scanner: true, ffmpeg: true,
+        free_mib: 8000, total_mib: 20000, recent_blocks: 4, ...initialSystem };
     const totals = { items: 1, bytes: 1048576, recycled_bytes: 0 };
     const event = { actor_name: 'Editor', actor_id: 2, action: 'Access denied', created_at: '2026-01-01T00:00:00Z' };
     const mocks = {
         '/settings': settings, '/system': system, '/tags': { tags: [] }, '/items': { items: [item], total: 1 },
         '/recovery': {}, '/albums': { albums: [] },
-        '/permissions?q=': { users: [
-            { id: 1, name: 'Site owner', roles: [roles[0]],
-                effective: { site_admin: true, member: true, manager: true, gallery_admin: true, create_album: true, create_subalbum: true, delete_album: true },
-                sources: { site_admin: [1], member: [1], manager: [1], gallery_admin: [1], create_album: [1], create_subalbum: [1], delete_album: [1] } },
-            { id: 2, name: 'Contributor', roles: roles.slice(1),
-                effective: { member: true, publish: true }, sources: { member: [2], publish: [3] } },
-        ], more: true },
-        '/permissions?q=%233': { users: [{ id: 3, name: 'Pending member', roles: [roles[2]],
-            effective: { member: false, publish: false }, sources: { publish: [3] } }], more: false },
-        '/permissions?q=nobody': { users: [], more: false },
         '/usage': { totals, users: [{ ...totals, owner_id: 2, author: 'Editor' }],
             disk: { free_bytes: 1048576, total_bytes: 10485760, used_percent: 90, stopped: true } },
         '/activity': { events: [{ ...event, id: 2 }], more: true },
@@ -60,10 +51,29 @@ async function open(browser, actor, mode = 'settings', item = video) {
             remote.push(req.url());
             return route.fulfill({ contentType: 'text/html', body: '' });
         }
-        if (url.pathname === '/') return route.fulfill({ contentType: 'text/html', body: '<!doctype html>' });
-        const key = url.pathname + (['/activity', '/permissions'].includes(url.pathname) ? url.search : '');
+        if (url.pathname === '/') {
+            // Serve the complete page again after a system change triggers a reload.
+            const data = JSON.stringify(actor).replaceAll('&', '&amp;').replaceAll('"', '&quot;');
+            return route.fulfill({ contentType: 'text/html', body: `<!doctype html><html class="dark-mode">
+                <head><meta charset="utf-8"><link rel="stylesheet" href="/gallery.css"></head><body>
+                <div id="ig-gallery" data-base="/" data-actor="${data}" data-mode="${mode}"></div>
+                <script src="/gallery.js"></script></body></html>` });
+        }
+        if (url.pathname === '/gallery.js' || url.pathname === '/gallery.css') {
+            return route.fulfill({ path: path.join(assets, url.pathname.slice(1)) });
+        }
+        const key = url.pathname + (url.pathname === '/activity' ? url.search : '');
         requests.push(key);
-        if (key === '/settings' && req.method() === 'POST') {
+        if (!system.enabled && system.initialized && key !== '/system') {
+            problems.push('Request while disabled: ' + key);
+            return route.abort();
+        }
+        if (key === '/system' && req.method() === 'POST') {
+            const payload = req.postDataJSON();
+            posts.push(payload);
+            system.enabled = payload.action === 'enable';
+            system.initialized = system.existing = true;
+        } else if (key === '/settings' && req.method() === 'POST') {
             const payload = req.postDataJSON();
             posts.push(payload);
             const { section, confirm_default_role, ...changes } = payload;
@@ -81,11 +91,53 @@ async function open(browser, actor, mode = 'settings', item = video) {
         return route.fulfill({ json: mocks[key] });
     });
     await page.goto(origin + (actor.admin && !actor.site_admin ? '/#security' : '/'));
-    await page.setContent('<!doctype html><html class="dark-mode"><body><div id="ig-gallery" data-base="/"></div></body></html>');
-    await page.locator('#ig-gallery').evaluate((root, data) => Object.assign(root.dataset, data), { actor: JSON.stringify(actor), mode });
-    await page.addStyleTag({ path: path.join(assets, 'gallery.css') });
-    await page.addScriptTag({ path: path.join(assets, 'gallery.js') });
     return { page, posts, requests, remote };
+}
+
+async function systemControls(browser) {
+    const actor = { admin: true, site_admin: true };
+    const { page, posts, requests } = await open(browser, actor);
+    await page.getByRole('checkbox', { name: 'Require independent approval' }).check();
+    await page.getByRole('tab', { name: 'System & storage' }).click();
+    const disable = page.getByRole('button', { name: 'Disable Gallery', exact: true });
+    let prompt;
+    page.once('dialog', dialog => {
+        prompt = dialog.message();
+        return dialog.dismiss();
+    });
+    await disable.click();
+    assert.match(prompt, /Media, albums and settings will be kept/);
+    assert.match(prompt, /unsaved changes/);
+    assert.deepEqual(posts, []);
+    requests.length = 0;
+    page.once('dialog', dialog => dialog.accept());
+    await Promise.all([page.waitForEvent('load'), disable.click()]);
+    await page.getByText('Disabled', { exact: true }).waitFor();
+    assert.deepEqual(posts, [{ action: 'disable' }]);
+    assert.deepEqual(requests, ['/system', '/system']);
+    assert.equal(new URL(page.url()).hash, '#system');
+    requests.length = 0;
+    await page.goto(origin + '/?direct#access');
+    const enable = page.getByRole('button', { name: 'Re-enable Gallery' });
+    await enable.waitFor();
+    assert.equal(new URL(page.url()).hash, '#system');
+    assert.deepEqual(requests, ['/system']);
+    assert.deepEqual(await page.getByRole('tab').allTextContents(), ['System & storage']);
+    assert.equal(await page.locator('#ig-panel-access, .ig-settings-form, #ig-gallery a').count(), 0);
+    requests.length = 0;
+    await Promise.all([page.waitForEvent('load'), enable.click()]);
+    await page.getByRole('heading', { name: 'Access & roles' }).waitFor();
+    assert.deepEqual(posts, [{ action: 'disable' }, { action: 'enable' }]);
+    assert.deepEqual(requests, ['/system', '/system', '/settings']);
+    assert.equal(new URL(page.url()).hash, '#access');
+    await page.close();
+
+    const fresh = await open(browser, actor, 'settings', video, { enabled: false, initialized: false, existing: false });
+    await fresh.page.getByText('Setup required').waitFor();
+    assert.equal(await fresh.page.getByRole('button', { name: 'Enable gallery', exact: true }).isEnabled(), true);
+    assert.equal(await fresh.page.getByRole('tab', { name: 'Access & roles' }).count(), 1);
+    assert.deepEqual(fresh.requests, ['/system', '/settings']);
+    await fresh.page.close();
 }
 
 async function admin(browser) {
@@ -133,7 +185,7 @@ async function delegated(browser) {
     await page.getByRole('heading', { name: 'Create a tag' }).waitFor();
     assert.deepEqual(await page.getByRole('tab').allTextContents(), ['Tags & categories']);
     assert.equal(await page.locator('.ig-settings-form').count(), 0);
-    assert.equal(await page.locator('.ig-user-permissions, [name="independent_approval"]').count(), 0);
+    assert.equal(await page.locator('[name="independent_approval"]').count(), 0);
     assert.deepEqual(requests.sort(), ['/settings', '/system', '/tags']);
     await page.close();
 }
@@ -141,25 +193,15 @@ async function delegated(browser) {
 async function permissions(browser) {
     const { page, requests, posts } = await open(browser, { admin: true, site_admin: true });
     const access = page.locator('#ig-panel-access');
-    const info = access.locator('.ig-user-permissions');
-    const search = info.getByRole('searchbox');
-    await search.waitFor();
+    await access.getByText(/settings-manage.*automatically a site admin/).waitFor();
+    assert.equal(await access.getByText('Effective permissions by user').count(), 0);
+    assert.equal(await access.getByRole('searchbox').count(), 0);
+    assert.equal(await access.getByRole('button', { name: 'Check access' }).count(), 0);
+    const operator = access.getByRole('row').filter({ hasText: 'Site operators' });
+    await operator.getByText('Site admin', { exact: true }).waitFor();
+    assert.equal(await operator.getByRole('checkbox').count(), 1);
+    assert.equal(await operator.getByRole('checkbox', { name: 'Site operators — Publish' }).isChecked(), false);
     assert(!requests.some(key => key.startsWith('/permissions')));
-    await info.getByRole('button', { name: 'Check access' }).click();
-    await info.getByText(/Narrow your search/).waitFor();
-    const summary = await info.locator('summary').allTextContents();
-    assert.match(summary[0], /BookStack admin, Member, Manage, Gallery manager, Create albums, Create sub-albums, Delete albums/);
-    assert.doesNotMatch(summary[0], /Publish/);
-    await info.locator('summary').last().click();
-    await info.getByText('Member · Editors', { exact: true }).waitFor();
-    await info.getByText('Publish · Readers', { exact: true }).waitFor();
-    await search.fill('nobody');
-    await search.press('Enter');
-    await info.getByText('No matching users.').waitFor();
-    await search.fill('#3');
-    await search.press('Enter');
-    await info.getByText(/No gallery access/).click();
-    await info.getByText(/inactive until membership is granted/).waitFor();
     await page.setViewportSize({ width: 375, height: 760 });
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
 
@@ -179,7 +221,6 @@ async function permissions(browser) {
     await member.check();
     assert.equal(await warning.isVisible(), false);
     assert.deepEqual((await save(access)).member, [2, 3]);
-    assert.equal(await info.locator('summary').count(), 0);
     await member.uncheck();
     await save(access);
     assert.deepEqual(dialogs, []);
@@ -256,6 +297,7 @@ async function privacy(browser, overrides, canEmbed) {
     const browser = await chromium.launch({ headless: true, channel: process.env.PLAYWRIGHT_CHANNEL });
     try {
         await admin(browser);
+        await systemControls(browser);
         await delegated(browser);
         await permissions(browser);
         await publisher(browser, false);

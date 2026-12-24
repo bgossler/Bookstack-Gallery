@@ -1900,7 +1900,7 @@
                     permissions.node.hidden = kind.value !== 'category';
                     kind.addEventListener('change', () => { permissions.node.hidden = kind.value !== 'category'; });
                     const save = el('button', { class: 'ig-button ig-primary', type: 'submit' }, tag ? 'Save tag' : 'Create tag');
-                    permissions.node.append(el('p', { class: 'ig-help' }, 'Administrators also need a selected role to assign this category.'));
+                    permissions.node.append(el('p', { class: 'ig-help' }, 'Site admins and Gallery managers also need a selected role to assign this category.'));
                     const form = el('form', { class: 'ig-inline-form', autocomplete: 'off' },
                         el('h3', {}, tag ? 'Edit tag' : 'Create a tag'),
                         el('div', { class: 'ig-tag-fields' }, field('Name', name), kind.options.length > 1 ? field('Type', kind) : null),
@@ -1985,67 +1985,15 @@
         ['publish', 'Publish', 'Publish media and review submissions.'],
         ['manager', 'Manage', 'Change visibility and handle removal requests for accessible media.'],
         ['gallery_admin', 'Gallery manager',
-            'Includes membership, album management, tags and recovery. Publishing is separate. Only BookStack admins can change gallery settings.'],
+            'Includes membership, album management, tags and recovery. Only site admins can change Gallery settings or view reports.'],
     ];
     const albumRights = [
         ['create_album', 'Top level', 'Create top-level albums.'],
         ['create_subalbum', 'Sub-albums', 'Create albums inside existing albums.'],
         ['delete_album', 'Delete', 'Move albums you manage to the Recycle Bin.'],
     ];
-    const rightLabels = { site_admin: 'BookStack admin', ...Object.fromEntries(accessRights),
+    const rightLabels = { site_admin: 'Site admin', ...Object.fromEntries(accessRights),
         create_album: 'Create albums', create_subalbum: 'Create sub-albums', delete_album: 'Delete albums' };
-
-    function userPermissions({ id, name, roles, effective, sources }) {
-        const names = new Map(roles.map(role => [role.id, role.name]));
-        const rights = [];
-        const details = el('div', { class: 'ig-permission-key' },
-            el('p', {}, el('strong', {}, 'BookStack roles'), ' · ', [...names.values()].join(', ') || 'None'));
-        for (const [key, label] of Object.entries(rightLabels)) {
-            const grants = sources[key] || [];
-            if (!effective[key] && !grants.length) continue;
-            if (effective[key]) rights.push(label);
-            const from = grants.map(roleId => names.get(roleId) || `Role #${roleId}`).join(', ');
-            const inactive = effective[key] ? '' : ' (inactive until membership is granted)';
-            details.append(el('p', {}, el('strong', {}, label), inactive, ' · ', from || 'Automatic'));
-        }
-        return el('details', {}, el('summary', {}, el('strong', {}, `${name} #${id}`),
-            ' · ', rights.join(', ') || 'No gallery access'), details);
-    }
-
-    function permissionLookup() {
-        const query = el('input', { type: 'search', placeholder: 'Name or #ID', maxlength: 150, 'aria-label': 'BookStack user' });
-        const form = el('form', { class: 'ig-actions', role: 'search', 'aria-label': 'Gallery permissions' },
-            el('div', { class: 'ig-search' }, icon('search'), query),
-            el('button', { class: 'ig-button', type: 'submit' }, 'Check access'));
-        const status = el('p', { role: 'status', class: 'ig-save-result', hidden: true });
-        const results = el('div', {});
-        const node = el('section', { class: 'ig-user-permissions' }, el('h3', {}, 'Effective permissions by user'),
-            el('p', { class: 'ig-help' }, 'Shows saved gallery-wide permissions. Album rules may differ. Open a user to see which roles grant access.'), form, status, results);
-        let request;
-        function reset() {
-            request?.abort();
-            results.replaceChildren();
-            notify('', false, status);
-        }
-        query.addEventListener('input', reset);
-        form.addEventListener('submit', async event => {
-            event.preventDefault();
-            reset();
-            request = new AbortController();
-            const { signal } = request;
-            notify('Checking access…', false, status);
-            try {
-                const { users, more } = await api('/permissions?' + new URLSearchParams({ q: query.value.trim() }), undefined, signal);
-                if (signal.aborted) return;
-                results.replaceChildren(...users.map(userPermissions));
-                notify(!users.length ? 'No matching users.' : more ? `Showing the first ${users.length} matches. Narrow your search.`
-                    : `${users.length} ${users.length === 1 ? 'user' : 'users'} found.`, false, status);
-            } catch (error) {
-                if (!signal.aborted) notify(error.message, true, status);
-            }
-        });
-        return { node, reset };
-    }
 
     function roleSettings(config, section, help, permissions) {
         const header = el('tr', {}, el('th', { scope: 'col' }, 'BookStack role'),
@@ -2062,7 +2010,8 @@
             })));
         }
         const registrationLabel = el('small', { class: 'ig-registration-role' }, 'Default for new users');
-        const rows = config.roles.map(role => el('tr', {}, el('th', { scope: 'row', 'data-role-id': role.id }, role.name),
+        const rows = config.roles.map(role => el('tr', {}, el('th', { scope: 'row', 'data-role-id': role.id }, role.name,
+            role.is_admin ? el('small', { class: 'ig-registration-role' }, rightLabels.site_admin) : null),
             ...permissions.map(permission => permissionCell(role, permission))));
         const table = el('table', { class: 'ig-permissions', 'aria-labelledby': `ig-tab-${section}` },
             el('thead', {}, header), el('tbody', {}, ...rows));
@@ -2176,7 +2125,7 @@
     }
 
     function limitSettings(config) {
-        const warning = numberSetting(config, 'warn_percent', 'Disk usage warning', '%', 1, 98, 'Warn administrators when disk usage reaches this level.');
+        const warning = numberSetting(config, 'warn_percent', 'Disk usage warning', '%', 1, 98, 'Warn site admins when disk usage reaches this level.');
         const stop = numberSetting(config, 'stop_percent', 'Stop uploads', '%', 2, 99, 'Set above the warning level.');
         const form = optionForm('limits',
             numberSetting(config, 'uploads_minute', 'Uploads per minute', 'items', 1, 500, 'Per contributor.'),
@@ -2202,7 +2151,7 @@
         const form = optionForm('security',
             scan,
             toggleSetting(config, 'security_alerts', 'Show security notices',
-                'Alert site administrators in Gallery settings about storage, scanner failures and repeated blocked actions.'),
+                'Alert site admins in Gallery settings about storage, scanner failures and repeated blocked actions.'),
             numberSetting(config, 'audit_days', 'Activity log retention', 'days', 1, 365,
                 'Older entries are removed automatically. Shortening this period can permanently remove history.'));
         form.prepend(el('p', { class: system.scanner ? 'ig-system-ready' : 'ig-system-alert' },
@@ -2304,8 +2253,8 @@
 
     function systemSettings(system, config) {
         const { enabled, initialized, existing } = system;
-        const stateLabel = enabled ? 'Active' : initialized ? 'Paused' : 'Setup required';
-        const actionLabel = enabled ? 'Pause gallery' : initialized ? 'Resume gallery' : 'Enable gallery';
+        const stateLabel = enabled ? 'Active' : initialized ? 'Disabled' : 'Setup required';
+        const actionLabel = enabled ? 'Disable Gallery' : initialized ? 'Re-enable Gallery' : 'Enable gallery';
         const problem = system.error || (!enabled && !system.can_enable
             ? 'Check that SQLite and GD are available and BookStack can write to the storage folder.' : null);
         const result = el('p', { class: 'ig-save-result', role: 'status', hidden: true });
@@ -2314,14 +2263,14 @@
 
         async function changeState() {
             const prompts = [];
-            if (enabled) prompts.push('Pause the gallery for everyone? Media, albums and settings will be kept.');
+            if (enabled) prompts.push('Disable Gallery for everyone? The Media link will disappear and gallery files will be inaccessible. Media, albums and settings will be kept.');
             if (root.querySelector('.ig-unsaved')) prompts.push('Reloading settings will discard unsaved changes. Continue?');
             if (prompts.length && !window.confirm(prompts.join('\n\n'))) return;
             toggle.disabled = true;
-            notify(enabled ? 'Pausing gallery…' : 'Preparing gallery storage…', false, result);
+            notify(enabled ? 'Disabling gallery…' : 'Preparing gallery storage…', false, result);
             try {
-                const saved = await api('/system', { action: enabled ? 'pause' : 'enable' });
-                if (saved.enabled === enabled) throw new Error(saved.error || 'The gallery status did not change.');
+                const saved = await api('/system', { action: enabled ? 'disable' : 'enable' });
+                if (saved.enabled !== !enabled) throw new Error(saved.error || 'The gallery status did not change.');
                 // BookStack renders the gallery link and session permissions with the page.
                 history.replaceState(history.state, '', saved.enabled ? '#access' : '#system');
                 location.reload();
@@ -2343,7 +2292,8 @@
             el('div', { class: 'ig-system-header' },
                 el('strong', { class: enabled ? 'ig-system-ready' : '' }, stateLabel),
                 el('span', { class: 'ig-help' }, `Version ${system.version} · Schema ${system.schema}`)),
-            el('p', {}, 'The gallery uses your BookStack session and role permissions. ',
+            !enabled && initialized ? el('p', {}, 'The gallery is unavailable to everyone. Your media, albums and settings are kept for when you re-enable it.') :
+            el('p', {}, 'Your existing BookStack login gives you full access to Gallery settings as a site admin. ',
                 enabled ? el('a', { href: '#access' }, 'Review access & roles') : 'Review access and roles after enabling it.'),
             el('div', { class: 'ig-actions' }, toggle, result),
             problem ? el('p', { class: 'ig-save-result ig-error', role: 'alert' }, problem) : null,
@@ -2351,7 +2301,7 @@
                 el('div', { class: 'ig-system-path', dir: 'ltr' }, system.path),
                 el('p', { class: 'ig-help' }, 'Include this entire folder and the BookStack database in your backups.')),
             el('section', {}, el('h3', {}, 'Server checks'),
-                systemWarnings(system, config),
+                config ? systemWarnings(system, config) : null,
                 el('dl', { class: 'ig-system-checks' },
                     detail('Free space', size(system.free_mib)), detail('Disk capacity', size(system.total_mib)),
                     detail('PHP upload limit', size(system.upload_mib)), check('SQLite', system.sqlite),
@@ -2447,18 +2397,27 @@
     async function showSettings() {
         root.replaceChildren(el('p', { class: 'ig-loading', role: 'status' }, 'Loading gallery settings…'));
         try {
-            const [config, system] = await Promise.all([api('/settings'), api('/system')]);
+            const system = await api('/system');
+            const disabled = !system.enabled && system.initialized;
+            if (disabled && !actor.site_admin) {
+                root.replaceChildren(emptyState('settings', 'Gallery disabled', 'A site admin can re-enable the gallery.'));
+                return;
+            }
+            const config = disabled ? null : await api('/settings');
+            const configure = actor.site_admin && !disabled;
             const tags = system.enabled ? tagManagement(config.roles) : null;
-            const usage = actor.site_admin && system.initialized ? settingsReport('usage', config) : null;
-            const activity = actor.site_admin && system.initialized ? settingsReport('activity', config) : null;
-            const lookup = actor.site_admin ? permissionLookup() : null;
-            const access = actor.site_admin ? roleSettings(config, 'access',
-                'Publishing and moderation require membership. Permissions can come from different roles.', accessRights) : null;
-            const albums = actor.site_admin ? roleSettings(config, 'albums',
+            const usage = configure && system.initialized ? settingsReport('usage', config) : null;
+            const activity = configure && system.initialized ? settingsReport('activity', config) : null;
+            const access = configure ? roleSettings(config, 'access',
+                'Anyone who can manage BookStack settings (settings-manage) is automatically a site admin here. ' +
+                'Publishing and moderation require membership. Permissions can come from different roles. Even site admins need the Publish grant.', accessRights) : null;
+            const albums = configure ? roleSettings(config, 'albums',
                 'These permissions require gallery membership. Public albums also require publishing rights.', albumRights) : null;
             const categories = actor.site_admin ? [
                 ['system', 'System & storage', 'settings', systemSettings(system, config)],
-                ['access', 'Access & roles', 'user', el('div', {}, access.node, lookup.node)],
+            ] : [];
+            if (configure) categories.push(
+                ['access', 'Access & roles', 'user', access.node],
                 ['albums', 'Albums', 'album', albums.node],
                 ['images', 'Images & metadata', 'image', imageSettings(config)],
                 ['videos', 'Videos', 'video', videoSettings(config)],
@@ -2466,8 +2425,8 @@
                 ['limits', 'Resource limits', 'settings', limitSettings(config)],
                 ['security', 'Security', 'review', securitySettings(config, system)],
                 ['recovery', 'Removal & recovery', 'restore', recoverySettings(config)],
-            ] : [];
-            categories.push(['tags', 'Tags & categories', 'tag', tags?.node ?? el('p', {},
+            );
+            if (!disabled) categories.push(['tags', 'Tags & categories', 'tag', tags?.node ?? el('p', {},
                 actor.site_admin ? 'To manage tags and categories, enable the gallery in ' : 'Tag management is unavailable while the gallery is inactive.',
                 actor.site_admin ? el('a', { href: '#system' }, 'System & storage') : null)]);
             if (usage) categories.push(['usage', 'Storage usage', 'grid', usage.node]);
@@ -2510,6 +2469,7 @@
                 }
             }
             function fromHash() {
+                if (disabled && location.hash !== '#system') history.replaceState(history.state, '', '#system');
                 const requested = location.hash.slice(1) || (system.enabled ? 'access' : 'system');
                 const index = categories.findIndex(([key]) => key === requested);
                 activate(Math.max(0, index), false);
@@ -2518,7 +2478,7 @@
             const alerts = el('div', { class: 'ig-system-warnings', role: 'status' });
             function refreshAlerts() {
                 alerts.replaceChildren();
-                if (!actor.site_admin || !config.security_alerts || !system.initialized) return;
+                if (!configure || !config.security_alerts || !system.initialized) return;
                 const messages = [];
                 if (system.recent_blocks >= 3) messages.push(el('a', { href: '#activity' },
                     `${system.recent_blocks} blocked actions logged within the past hour`));
@@ -2537,7 +2497,6 @@
                 Object.assign(config, event.detail);
                 access?.refresh();
                 albums?.refresh();
-                if (event.target === access?.node || event.target === albums?.node) lookup.reset();
                 settings.querySelector('.ig-system-warnings')?.replaceWith(systemWarnings(system, config));
                 refreshAlerts();
             });

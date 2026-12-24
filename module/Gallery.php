@@ -18,11 +18,19 @@ final class Gallery
 
     private const SYSTEM_KEY = 'media-gallery-embedded';
     private const ROLE_KEY = 'media-gallery-role-map';
+    private const MANAGE_SETTINGS = 'settings-manage';
     private const HEADERS = [
         'Cache-Control' => 'private, no-store',
         'X-Content-Type-Options' => 'nosniff',
         'Cross-Origin-Resource-Policy' => 'same-origin',
     ];
+
+    // Use BookStack's own Settings permission even before a gallery catalog exists.
+    public static function canManageSettings(): bool
+    {
+        $user = user();
+        return !$user->isGuest() && $user->can(self::MANAGE_SETTINGS);
+    }
 
     private function actor(): array
     {
@@ -35,7 +43,7 @@ final class Gallery
                 'delete_album' => false, 'site_admin' => false] + $options;
         }
         $ids = array_map('intval', $user->roles->pluck('id')->all());
-        $rights = $this->effectiveRights($map, $ids, $user->hasSystemRole('admin'));
+        $rights = $this->effectiveRights($map, $ids, self::canManageSettings());
         $rights['admin'] = $rights['gallery_admin'];
         unset($rights['gallery_admin']);
         return ['id' => (int) $user->id, 'name' => (string) $user->name,
@@ -54,7 +62,7 @@ final class Gallery
     public function settingsPage()
     {
         $actor = $this->actor();
-        if (!$actor['admin']) {
+        if (!$actor['admin'] || (!$actor['site_admin'] && self::disabled())) {
             return $this->denied($actor, 'Gallery settings');
         }
 
@@ -75,6 +83,9 @@ final class Gallery
 
     public function asset(Request $request, string $kind)
     {
+        if (self::disabled() && !self::canManageSettings()) {
+            return $this->error('Gallery unavailable.', 404);
+        }
         $type = $kind === 'js' ? 'text/javascript' : 'text/css';
         $content = file_get_contents(__DIR__ . "/assets/gallery.$kind");
         return response($content, 200, [
@@ -92,22 +103,20 @@ final class Gallery
 
     private function roles(?int $defaultRole = null): array
     {
-        return Role::query()->orderBy('display_name')->get()
+        return Role::query()->with('permissions')->orderBy('display_name')->get()
             ->reject(fn ($r) => $r->system_name === 'public')
             ->map(fn ($r) => ['id' => (int) $r->id, 'name' => $r->display_name,
-                'is_admin' => $r->system_name === 'admin'] +
+                'is_admin' => $r->hasPermission(self::MANAGE_SETTINGS)] +
                 ($defaultRole === null ? [] : ['is_default' => $defaultRole === (int) $r->id]))->values()->all();
     }
 
-    private function eligibleUsers(): array
+    private function eligibleUsers(array $roles): array
     {
         $map = $this->roleMap();
-        $memberRoles = array_merge($map['member'], $map['gallery_admin']);
-        return User::query()->whereHas('roles', static function ($roles) use ($memberRoles) {
-            $roles->where(static function ($query) use ($memberRoles) {
-                $query->whereIn('roles.id', $memberRoles)->orWhere('roles.system_name', 'admin');
-            });
-        })->orderBy('name')->get(['id', 'name', 'system_name'])
+        $settingsRoles = array_column(array_filter($roles, static fn ($role) => $role['is_admin']), 'id');
+        $memberRoles = array_merge($map['member'], $map['gallery_admin'], $settingsRoles);
+        return User::query()->whereHas('roles', static fn ($query) => $query->whereIn('roles.id', $memberRoles))
+            ->orderBy('name')->get(['id', 'name', 'system_name'])
             ->reject(fn ($user) => $user->isGuest())
             ->map(fn ($user) => ['id' => (int) $user->id, 'name' => $user->name])->values()->all();
     }
@@ -128,7 +137,8 @@ final class Gallery
                 return $this->error('Album management permission is required.');
             }
         }
-        return response()->json(['roles' => $this->roles(), 'users' => $this->eligibleUsers()], 200, self::HEADERS);
+        $roles = $this->roles();
+        return response()->json(['roles' => $roles, 'users' => $this->eligibleUsers($roles)], 200, self::HEADERS);
     }
 
     private function validIds($ids, array $valid): bool
@@ -202,14 +212,15 @@ final class Gallery
         if (array_key_exists('description', $data) && $data['description'] === null) {
             $data['description'] = '';
         }
-        $roleIds = $userIds = null;
+        $roles = $roleIds = $userIds = null;
         foreach (['roles', 'contributor_roles', 'manager_roles', 'contributor_users', 'manager_users'] as $key) {
             if (!array_key_exists($key, $data)) {
                 continue;
             }
+            $roles ??= $this->roles();
             $valid = str_ends_with($key, '_users')
-                ? ($userIds ??= array_column($this->eligibleUsers(), 'id'))
-                : ($roleIds ??= array_column($this->roles(), 'id'));
+                ? ($userIds ??= array_column($this->eligibleUsers($roles), 'id'))
+                : ($roleIds ??= array_column($roles, 'id'));
             if (!$this->validIds($data[$key], $valid)) {
                 return $this->error('A user or role is unavailable. Refresh the list.', 422);
             }
@@ -250,6 +261,9 @@ final class Gallery
 
     public function upload(Request $request)
     {
+        if (!self::active()) {
+            return $this->error('Gallery unavailable.', 404);
+        }
         $actor = $this->actor();
         if (!$actor['member']) {
             return $this->error('A member account is required for uploads.');
@@ -320,6 +334,9 @@ final class Gallery
 
     public function file(Request $request, string $id, string $kind)
     {
+        if (!self::active()) {
+            return $this->error('Gallery unavailable.', 404);
+        }
         $download = in_array($kind, ['image', 'video'], true) && $request->boolean('download');
         $query = $download ? ['download' => 1] : [];
         $album = $request->query('album');
@@ -344,6 +361,13 @@ final class Gallery
     public static function active(): bool
     {
         return setting(self::SYSTEM_KEY, '') === 'enabled';
+    }
+
+    // An unconfigured installation still needs setup. Treat legacy pauses as disabled.
+    private static function disabled(): bool
+    {
+        $state = setting(self::SYSTEM_KEY, '');
+        return $state !== '' && $state !== 'enabled';
     }
 
     private function storage(): string
@@ -422,7 +446,7 @@ final class Gallery
     public function system(Request $request)
     {
         $actor = $this->actor();
-        if (!$actor['admin'] || ($request->isMethod('POST') && !$actor['site_admin'])) {
+        if (!$actor['admin'] || (!$actor['site_admin'] && (self::disabled() || $request->isMethod('POST')))) {
             return $this->denied($actor, 'System settings');
         }
         if (!$actor['site_admin']) {
@@ -440,8 +464,9 @@ final class Gallery
                     }
                     $this->engine($actor, true);
                     setting()->put(self::SYSTEM_KEY, 'enabled');
-                } elseif ($action === 'pause' && self::active()) {
-                    setting()->put(self::SYSTEM_KEY, 'paused');
+                } elseif (in_array($action, ['disable', 'pause'], true) && self::active()) {
+                    // Change only the stored state. Keep the existing catalog and all media in place.
+                    setting()->put(self::SYSTEM_KEY, 'disabled');
                 } else {
                     return $this->error('Unknown or unavailable gallery action.', 422);
                 }

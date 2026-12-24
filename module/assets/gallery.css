@@ -466,12 +466,6 @@ html.dark-mode #ig-gallery[data-mode="settings"] { --ig-success: #8fd4a4; }
 #ig-gallery .ig-permissions label { display: grid; place-items: center; min-height: 35px; cursor: pointer; }
 #ig-gallery .ig-permissions .ig-automatic { color: var(--ig-subtle); font-size: 13px; }
 #ig-gallery .ig-registration-role { display: block; color: var(--ig-subtle); font-size: 12px; font-weight: 400; }
-#ig-gallery .ig-user-permissions { display: grid; gap: 8px; border-top: 1px solid var(--ig-line); margin-top: 20px; padding-top: 16px; }
-#ig-gallery .ig-user-permissions h3 { font-size: 15px; color: var(--ig-text); }
-#ig-gallery .ig-user-permissions details { border-top: 1px solid var(--ig-line); }
-#ig-gallery .ig-user-permissions summary { padding: 9px 0; cursor: pointer; color: var(--ig-text); }
-#ig-gallery .ig-user-permissions summary:focus-visible { outline: 2px solid var(--ig-blue); }
-#ig-gallery .ig-user-permissions .ig-permission-key { padding: 0 0 10px 16px; }
 #ig-gallery .ig-permission-key { display: grid; gap: 3px; font-size: 13px; color: var(--ig-subtle); }
 #ig-gallery .ig-permission-key strong { font-weight: 600; color: var(--ig-text); }
 #ig-gallery .ig-setting-row {

@@ -8,6 +8,7 @@ namespace Illuminate\Http {
         public function __construct(private array $values = [], private string $method = 'GET') {}
         public function isMethod(string $method): bool { return $method === $this->method; }
         public function input(string $name, mixed $default = null): mixed { return $this->values[$name] ?? $default; }
+        public function only(array $fields): array { return array_intersect_key($this->values, array_flip($fields)); }
         public function file(string $name): mixed { return null; }
         public function query(string $name, mixed $default = null): mixed { return $this->values[$name] ?? $default; }
         public function integer(string $name, int $default): int { return (int) $this->query($name, $default); }
@@ -15,55 +16,75 @@ namespace Illuminate\Http {
 }
 
 namespace BookStack\Users\Models {
+    final class Role
+    {
+        private function __construct(public int $id, public string $display_name, public string $system_name,
+            public array $permissions = []) {}
+        public function hasPermission(string $name): bool { return in_array($name, $this->permissions, true); }
+        public static function fixtures(): array {
+            static $roles;
+            return $roles ??= [
+                1 => new self(1, 'Administrators', 'admin', ['settings-manage']),
+                2 => new self(2, 'Curators', '', ['users-manage']),
+                3 => new self(3, 'Public', 'public'),
+                4 => new self(4, 'Members', ''),
+                5 => new self(5, 'Site maintainers', '', ['settings-manage']),
+            ];
+        }
+        public static function query(): Rows { return new Rows(array_values(self::fixtures())); }
+    }
+
     final class User
     {
-        public function __construct(public int $id, public string $name, public array $roles, private bool $guest = false) {}
+        public Rows $roles;
+        private function __construct(public int $id, public string $name, array $roles, private bool $guest = false) {
+            $this->roles = new Rows($roles);
+        }
         public function isGuest(): bool { return $this->guest; }
-        public static function query(): UserQuery {
-            $admin = (object) ['id' => 1, 'display_name' => 'Admins', 'system_name' => 'admin'];
-            $curator = (object) ['id' => 2, 'display_name' => 'Curators', 'system_name' => ''];
-            $member = (object) ['id' => 4, 'display_name' => 'Members', 'system_name' => ''];
-            $data = [new self(0, 'Public', [], true), new self(1, 'Owner', [$admin]), new self(2, 'Curator', [$curator]),
-                new self(5, 'Combined', [$member, $curator])];
-            foreach (range(6, 30) as $id) $data[] = new self($id, "Reader $id", [$member]);
-            return new UserQuery($data);
+        public function can(string $permission): bool {
+            foreach ($this->roles as $role) {
+                if ($role->hasPermission($permission)) return true;
+            }
+            return false;
+        }
+        public static function query(): Rows {
+            $roles = Role::fixtures();
+            $data = [new self(0, 'Public', [$roles[3]], true), new self(1, 'Owner', [$roles[1]]),
+                new self(2, 'Curator', [$roles[2]]), new self(3, 'Maintainer', [$roles[5]]),
+                new self(5, 'Combined', [$roles[4], $roles[2]])];
+            foreach (range(6, 30) as $id) $data[] = new self($id, "Reader $id", [$roles[4]]);
+            return new Rows($data);
         }
     }
 
-    final class UserQuery
+    // Only the query and collection operations exercised by the controller.
+    final class Rows implements \IteratorAggregate
     {
         public function __construct(private array $rows) {}
-        public function with(string $relation): self { return $this; }
+        public function getIterator(): \Traversable { yield from $this->rows; }
+        public function with(string $relation): self {
+            \check($relation === ($this->rows[0] instanceof User ? 'roles.permissions' : 'permissions'),
+                'Unexpected permission relation');
+            return $this;
+        }
         public function orderBy(string $key): self { return $this; }
         public function where(string $field, int $id): self { return $this->reject(fn ($u) => $u->id !== $id); }
+        public function whereHas(string $relation, callable $filter): self {
+            \check($relation === 'roles', 'Unexpected directory relation');
+            return $this->reject(fn ($u) => !$filter($u->roles)->all());
+        }
+        public function whereIn(string $field, array $ids): self {
+            \check($field === 'roles.id', 'Unexpected directory role key');
+            return $this->reject(fn ($role) => !in_array($role->id, $ids, true));
+        }
         public function whereRaw(string $sql, array $bindings): self {
             $term = strtr(substr($bindings[0], 1, -1), ['!!' => '!', '!%' => '%', '!_' => '_']);
             return $this->reject(fn ($u) => stripos($u->name, $term) === false);
         }
         public function limit(int $count): self { return new self(array_slice($this->rows, 0, $count)); }
-        public function get(array $columns): self { return $this; }
+        public function get(array $columns = []): self { return $this; }
+        public function pluck(string $key): self { return new self(array_column($this->rows, $key)); }
         public function reject(callable $test): self { return new self(array_filter($this->rows, fn ($u) => !$test($u))); }
-        public function values(): self { return new self(array_values($this->rows)); }
-        public function all(): array { return $this->rows; }
-    }
-
-    // Only the role query and collection operations used by the settings controller.
-    final class Role
-    {
-        private function __construct(private array $rows) {}
-        public static function query(): self {
-            return new self([
-                (object) ['id' => 1, 'display_name' => 'Administrators', 'system_name' => 'admin'],
-                (object) ['id' => 2, 'display_name' => 'Curators', 'system_name' => ''],
-                (object) ['id' => 3, 'display_name' => 'Public', 'system_name' => 'public'],
-                (object) ['id' => 4, 'display_name' => 'Members', 'system_name' => ''],
-            ]);
-        }
-        public function orderBy(string $key): self { return $this; }
-        public function get(): self { return $this; }
-        public function reject(callable $test): self {
-            return new self(array_filter($this->rows, static fn ($row) => !$test($row)));
-        }
         public function map(callable $transform): self { return new self(array_map($transform, $this->rows)); }
         public function values(): self { return new self(array_values($this->rows)); }
         public function all(): array { return $this->rows; }
@@ -71,6 +92,8 @@ namespace BookStack\Users\Models {
 }
 
 namespace {
+    use BookStack\Users\Models\Role;
+    use BookStack\Users\Models\User;
     use BookStackGallery\Media\Gallery;
     use Illuminate\Http\Request;
 
@@ -97,20 +120,7 @@ namespace {
         };
         return $name === null ? $store : ($store->values[$name] ?? $fallback);
     }
-    function user(): object {
-        static $actor;
-        return $actor ??= new class {
-            public int $id = 1;
-            public string $name = 'Host user';
-            public bool $admin = true;
-            public object $roles;
-            public function __construct() { $this->roles = $this; }
-            public function isGuest(): bool { return false; }
-            public function hasSystemRole(string $name): bool { return $this->admin && $name === 'admin'; }
-            public function pluck(string $field): self { return $this; }
-            public function all(): array { return [$this->admin ? 1 : 2]; }
-        };
-    }
+    function user(): User { return $GLOBALS['currentUser']; }
     function response(?string $body = null, int $status = 200, array $headers = []): mixed {
         if ($body !== null) return compact('body', 'status', 'headers');
         return new class {
@@ -120,21 +130,123 @@ namespace {
             }
         };
     }
-    function abort_unless(bool $ok, int $status): void { check($ok, "Unexpected status $status"); }
+    final class HttpAbort extends RuntimeException {}
+    function abort_unless(bool $ok, int $status): void {
+        if (!$ok) throw new HttpAbort("Unexpected status $status", $status);
+    }
+    function httpStatus(callable $request): int {
+        try {
+            return $request()['status'];
+        } catch (HttpAbort $error) {
+            return $error->getCode();
+        }
+    }
 
-    function signIn(bool $siteAdmin): void {
-        user()->admin = $siteAdmin;
-        user()->id = $siteAdmin ? 1 : 2;
-        user()->name = $siteAdmin ? 'Host user' : 'Curator';
+    function signIn(int $id): void {
+        $GLOBALS['currentUser'] = User::query()->where('id', $id)->values()->all()[0];
+    }
+
+    function exerciseHostPermission(Gallery $gallery): void {
+        $get = new Request();
+        $actor = $gallery->index()['data']['actor'];
+        check($actor['site_admin'] && $actor['admin'] && $actor['member'] && !$actor['publish'],
+            'Settings permission must grant administration without publishing');
+        $settings = $gallery->settings($get)['data'];
+        check(!$settings['member'] && !$settings['gallery_admin'] && !$settings['publish']
+            && array_column($settings['roles'], 'is_admin', 'id') === [1 => true, 2 => false, 4 => false, 5 => true],
+            'Incorrect setup defaults or BookStack permission flags');
+        $maintainer = static fn () => $gallery->permissions(new Request(['q' => '#3']))['data']['users'][0];
+        $summary = $maintainer();
+        check($summary['roles'][0]['is_admin'] && !$summary['effective']['publish']
+            && $summary['sources']['publish'] === [], 'Settings role incorrectly reported');
+        foreach (['site_admin', 'gallery_admin', 'member', 'manager', 'create_album', 'create_subalbum', 'delete_album'] as $key) {
+            check($summary['effective'][$key] && $summary['sources'][$key] === [5], "Missing settings source for $key");
+        }
+        $eligible = static fn () => array_column($gallery->directory()['data']['users'], 'id');
+        check($eligible() === [1, 3], 'Settings holders missing from album directory');
+        check($gallery->activity($get)['status'] === 200 && $gallery->usage()['status'] === 200,
+            'Settings holder cannot read reports');
+
+        Role::fixtures()[5]->permissions = [];
+        $actor = $gallery->index()['data']['actor'];
+        check(!Gallery::canManageSettings() && !$actor['site_admin'] && !$actor['admin'] && !$actor['member']
+            && $gallery->settingsPage()['status'] === 403 && $gallery->settings($get)['status'] === 403
+            && $gallery->system(new Request(['action' => 'pause'], 'POST'))['status'] === 403 && Gallery::active(),
+            'Revoked BookStack permission retained settings access');
+        signIn(1);
+        $summary = $maintainer();
+        check(!$summary['roles'][0]['is_admin'] && !$summary['effective']['site_admin']
+            && !$summary['effective']['gallery_admin'] && !$summary['sources']['site_admin']
+            && !$summary['sources']['gallery_admin'] && $eligible() === [1], 'Revoked role still shown as admin');
+        Role::fixtures()[5]->permissions = ['settings-manage'];
+    }
+
+    function exerciseDisable(Gallery $gallery, array $saved, array $access): void {
+        $get = new Request();
+        $system = static fn (string $action) => $gallery->system(new Request(['action' => $action], 'POST'));
+        $album = new Request(['name' => 'Keep this album', 'visibility' => 'member', 'manager_users' => [3]], 'POST');
+        check($gallery->editCollection($album, 'albums')['status'] === 201, 'Could not seed the gallery catalog');
+        $catalog = $gallery->discover($get, 'albums')['data']['albums'];
+        check(in_array('Keep this album', array_column($catalog, 'name'), true), 'Catalog fixture missing');
+
+        foreach ([0, 2, 6] as $id) {
+            signIn($id);
+            check($system('disable')['status'] === 403 && Gallery::active(), "User $id disabled the gallery");
+        }
+        signIn(1);
+        foreach (['disable', 'pause'] as $action) {
+            $result = $system($action);
+            check($result['status'] === 200 && !$result['data']['enabled'] && !Gallery::active()
+                && setting('media-gallery-embedded') === 'disabled',
+                "Site admin could not $action the gallery");
+            // Also exercise a stored pre-upgrade value, even if the old action now writes 'disabled'.
+            if ($action === 'pause') setting()->put('media-gallery-embedded', 'paused');
+            $state = $gallery->system($get)['data'];
+            check(!$state['enabled'] && $state['initialized'] && $state['existing'] && $state['can_enable']
+                && $gallery->settingsPage()['status'] === 200, 'Site admin lost the re-enable controls');
+            foreach (['js', 'css'] as $kind) {
+                check($gallery->asset($get, $kind)['status'] === 200, "Missing $kind while disabled");
+            }
+            $revoke = new Request(['section' => 'access'] + $access, 'POST');
+            foreach ([
+                'settings read' => fn () => $gallery->settings($get),
+                'settings write' => fn () => $gallery->settings($revoke),
+                'permissions' => fn () => $gallery->permissions($get),
+                'activity' => fn () => $gallery->activity($get),
+                'usage' => fn () => $gallery->usage(),
+                'gallery' => fn () => $gallery->index(),
+                'directory' => fn () => $gallery->directory(),
+                'items' => fn () => $gallery->items($get),
+                'image' => fn () => $gallery->file($get, str_repeat('a', 32), 'image'),
+                'albums' => fn () => $gallery->discover($get, 'albums'),
+                'album write' => fn () => $gallery->editCollection($album, 'albums'),
+                'recovery' => fn () => $gallery->recovery(),
+                'upload' => fn () => $gallery->upload(new Request([], 'POST')),
+            ] as $route => $request) {
+                check(httpStatus($request) === 404, "$route did not return 404 after $action");
+            }
+            foreach ([0, 2, 6] as $id) {
+                signIn($id);
+                check($gallery->settingsPage()['status'] === 403 && $gallery->system($get)['status'] === 403
+                    && $system('enable')['status'] === 403 && !Gallery::active(), "User $id gained recovery access");
+                check($gallery->asset($get, 'js')['status'] === 404 && $gallery->asset($get, 'css')['status'] === 404
+                    && $gallery->items($get)['status'] === 404, "User $id accessed disabled gallery resources");
+            }
+            signIn(1);
+            check($system('enable')['data']['enabled'] && Gallery::active(), "Re-enable failed after $action");
+            check($gallery->settings($get)['data'] === $saved && $gallery->discover($get, 'albums')['data']['albums'] === $catalog,
+                "Settings or catalog changed across $action and re-enable");
+        }
+        echo "PASS disable, legacy pause, admin recovery, disabled routes, catalog and settings preservation\n";
     }
 
     function exerciseSettings(Gallery $gallery): void {
-        signIn(true);
+        signIn(1);
         $get = new Request();
         $save = static fn (string $section, array $input) =>
             $gallery->settings(new Request(['section' => $section] + $input, 'POST'));
         $defaults = $gallery->settings($get)['data'];
-        check(array_column($defaults['roles'], 'id') === [1, 2, 4] && $defaults['roles'][0]['is_admin'],
+        check(array_column($defaults['roles'], 'id') === [1, 2, 4, 5] && $defaults['roles'][0]['is_admin'],
             'Wrong selectable BookStack roles');
         $access = ['member' => [], 'manager' => [], 'publish' => [], 'gallery_admin' => []];
         foreach ([[3], [999], ['2']] as $invalid) {
@@ -171,7 +283,7 @@ namespace {
         check($gallery->upload(new Request(['url' => 'https://youtu.be/0123456789a',
             'visibility' => 'member'], 'POST'))['status'] === 403, 'Disabled external upload accepted');
 
-        signIn(false);
+        signIn(2);
         $actor = $gallery->index()['data']['actor'];
         check($actor['admin'] && $actor['member'] && !$actor['site_admin'] && !$actor['manager'] && !$actor['publish'],
             'Delegated gallery manager received incorrect authority');
@@ -191,31 +303,27 @@ namespace {
             'Delegated manager accessed private reports');
         check($gallery->activity($get)['status'] === 403, 'Repeated report denial bypassed');
 
-        signIn(true);
+        signIn(1);
         check($gallery->settings($get)['data'] === $saved, 'Denied operation modified settings');
-        check($gallery->system(new Request(['action' => 'pause'], 'POST'))['status'] === 200 && !Gallery::active(),
-            'Site admin could not pause gallery');
-        check($save('access', $access)['status'] === 200, 'Cannot revoke delegation while paused');
-        signIn(false);
+        exerciseDisable($gallery, $saved, $access);
+        check($save('access', $access)['status'] === 200, 'Cannot revoke delegation after re-enable');
+        signIn(2);
         check($gallery->settingsPage()['status'] === 403 && $gallery->settings($get)['status'] === 403
             && $gallery->system($get)['status'] === 403, 'Revoked role still had management access');
-        check($gallery->system(new Request(['action' => 'enable'], 'POST'))['status'] === 403 && !Gallery::active(),
-            'Revoked manager enabled gallery');
-        signIn(true);
-        check($gallery->system(new Request(['action' => 'enable'], 'POST'))['data']['enabled'], 'Resume failed');
-        signIn(false);
+        check($gallery->system(new Request(['action' => 'disable'], 'POST'))['status'] === 403 && Gallery::active(),
+            'Revoked manager disabled gallery');
         $actor = $gallery->index()['data']['actor'];
         check(!$actor['admin'] && !$actor['member'], 'Role survived revocation');
-        signIn(true);
+        signIn(1);
         check($save('access', $grant)['status'] === 200, 'Could not restore gallery manager');
-        signIn(false);
+        signIn(2);
         check($gallery->index()['data']['actor']['admin'], 'Restored delegation did not apply immediately');
-        signIn(true);
+        signIn(1);
         check($save('access', $access)['status'] === 200, 'Could not reset role mapping');
     }
 
     function exercisePermissions(Gallery $gallery): void {
-        signIn(true);
+        signIn(1);
         setting()->put('registration-role', '2');
         $defaults = $gallery->settings(new Request())['data'];
         check(!$defaults['independent_approval'] && $defaults['roles'][1]['is_default'], 'Default approval or registration role');
@@ -244,6 +352,11 @@ namespace {
         $combined = $find('ombin')[0];
         check($combined['effective']['member'] && $combined['effective']['publish'] && !$combined['effective']['site_admin']
             && $combined['sources']['publish'] === [2] && $combined['sources']['member'] === [4], 'Combined role resolution');
+        signIn(5);
+        $publisher = $gallery->index()['data']['actor'];
+        check($publisher['publish'] && !$publisher['admin'] && !Gallery::canManageSettings()
+            && $gallery->settingsPage()['status'] === 403, 'Publisher gained settings access');
+        signIn(1);
         check(!$find('#2')[0]['effective']['publish'] && $find('#2')[0]['sources']['publish'] === [2], 'Publisher gate');
         check($find('1')[0]['effective']['site_admin'] && !$find('1')[0]['effective']['publish'], 'Implicit publisher grant');
         check($find('%') === [] && $gallery->permissions(new Request(['q' => []]))['status'] === 422, 'Query validation');
@@ -273,7 +386,8 @@ namespace {
         $targets = array_count_values(array_column($denied, 'target'));
         check(($targets['Activity log'] ?? 0) === 1 && isset($targets['Storage usage'], $targets['Gallery settings'],
             $targets['System settings']), 'Missing or duplicate denial events');
-        check($gallery->system(new Request())['data']['recent_blocks'] === count($denied),
+        $blocks = array_filter($events, static fn ($e) => in_array($e['action'], ['Access denied', 'Upload blocked'], true));
+        check($gallery->system(new Request())['data']['recent_blocks'] === count($blocks),
             'System diagnostics did not match recent denials');
 
         // Seed enough recent records to cross a page, plus an old record newer by ID.
@@ -304,6 +418,17 @@ namespace {
         setting()->put('unrelated-module-role-map', '{"member":[2],"gallery_admin":[2],"publish":[2]}');
         $gallery = new Gallery();
         $request = new Request();
+        // Even a misconfigured public role must not expose setup to guests.
+        Role::fixtures()[3]->permissions = ['settings-manage'];
+        foreach ([0, 2] as $id) {
+            signIn($id);
+            check(!Gallery::canManageSettings() && $gallery->settingsPage()['status'] === 403
+                && $gallery->system(new Request(['action' => 'enable'], 'POST'))['status'] === 403,
+                'Guest or unrelated permission gained setup access');
+        }
+        Role::fixtures()[3]->permissions = [];
+        signIn(3);
+        check(Gallery::canManageSettings(), 'Custom settings role cannot discover Gallery before setup');
         $state = $gallery->system($request)['data'];
         check(!Gallery::active() && !$state['existing'] && !$state['initialized'] && $state['can_enable']
             && $state['path'] === $dir && !file_exists($dir), 'Fresh install expected');
@@ -323,7 +448,9 @@ namespace {
                 && str_contains($asset['headers']['Cache-Control'], 'immutable'), "Invalid versioned $kind");
             check(!str_contains($gallery->asset($request, $kind)['headers']['Cache-Control'], 'immutable'), 'Stale asset risk');
         }
-        signIn(false);
+        exerciseHostPermission($gallery);
+        echo "PASS custom BookStack settings permission, setup, effective sources, directory and revocation\n";
+        signIn(2);
         $actor = $gallery->index()['data']['actor'];
         check(!$actor['admin'] && !$actor['member'] && !$actor['publish'] && !$actor['manager'], 'Inherited role mapping');
         check($gallery->system($request)['status'] === 403, 'Unmapped user gained setup access');

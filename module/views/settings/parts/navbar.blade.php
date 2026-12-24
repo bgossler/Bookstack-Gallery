@@ -9,7 +9,7 @@
         $end = strrpos($navbar, '</nav>');
     }
 @endphp
-@if($end !== false && (user()->hasSystemRole('admin') || ($selected === 'gallery' && ($actor['admin'] ?? false))) && \Illuminate\Support\Facades\Route::has('media-gallery.settings'))
+@if($end !== false && (\BookStackGallery\Media\Gallery::canManageSettings() || ($selected === 'gallery' && ($actor['admin'] ?? false))) && \Illuminate\Support\Facades\Route::has('media-gallery.settings'))
     {!! substr($navbar, 0, $end) !!}
         <a href="{{ route('media-gallery.settings') }}" @if($selected === 'gallery') class="active" aria-current="page" @endif>@icon('images')Gallery</a>
     {!! substr($navbar, $end) !!}

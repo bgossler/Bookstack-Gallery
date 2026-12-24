@@ -107,7 +107,7 @@ trait Settings
         $admins = [];
         foreach ($user->roles as $role) {
             $id = (int) $role->id;
-            $isAdmin = $role->system_name === 'admin';
+            $isAdmin = $role->hasPermission(self::MANAGE_SETTINGS);
             $roles[] = ['id' => $id, 'name' => $role->display_name, 'is_admin' => $isAdmin];
             if ($isAdmin) {
                 $admins[] = $id;
@@ -131,6 +131,9 @@ trait Settings
 
     public function permissions(Request $request)
     {
+        if (self::disabled()) {
+            return $this->error('Gallery unavailable.', 404);
+        }
         $actor = $this->actor();
         if (!$actor['site_admin']) {
             return $this->denied($actor, 'Effective permissions');
@@ -140,7 +143,7 @@ trait Settings
             return $this->error('Enter a name or user ID of up to 150 characters.', 422);
         }
         $query = trim($query);
-        $users = User::query()->with('roles');
+        $users = User::query()->with('roles.permissions');
         if (preg_match('/^#?([1-9][0-9]{0,17})$/D', $query, $match)) {
             $users = $users->where('id', (int) $match[1]);
         } elseif ($query !== '') {
@@ -175,6 +178,9 @@ trait Settings
         if (!$actor['admin'] || ($saving && !$actor['site_admin'])) {
             return $this->denied($actor, 'Gallery settings');
         }
+        if (self::disabled()) {
+            return $this->error('Gallery unavailable.', 404);
+        }
         $defaultRole = (int) setting('registration-role', 0);
         $roles = $this->roles($actor['site_admin'] ? $defaultRole : null);
         if (!$actor['site_admin']) {
@@ -206,7 +212,6 @@ trait Settings
                 && $request->input('confirm_default_role') !== $defaultRole) {
                 return $this->error('New accounts receive this role. Reload and confirm the elevated permissions before saving.', 409);
             }
-            // Role and security changes affect the entire installation, even when the gallery is paused.
             setting()->put(self::ROLE_KEY, json_encode($map, JSON_THROW_ON_ERROR));
             $this->recordSettings($actor, $section, $before, $map);
         }
@@ -224,14 +229,14 @@ trait Settings
         try {
             $this->engine($actor)->auditConfiguration($section, $before, $after);
         } catch (Throwable $error) {
-            // BookStack already saved the settings. A missing catalog must not block an emergency pause.
+            // BookStack already saved the state. Disabling must work even with a missing catalog.
             report($error);
         }
     }
 
     private function denied(array $actor, string $area)
     {
-        if ($actor['id'] && setting(self::SYSTEM_KEY, '') !== '') {
+        if ($actor['id'] && self::active()) {
             try {
                 $this->engine($actor)->auditDenial($area);
             } catch (Throwable $error) {
@@ -253,6 +258,9 @@ trait Settings
 
     private function adminReport(string $section, ?int $before = null)
     {
+        if (self::disabled()) {
+            return $this->error('Gallery unavailable.', 404);
+        }
         $actor = $this->actor();
         if (!$actor['site_admin']) {
             return $this->denied($actor, $section);

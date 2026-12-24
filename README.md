@@ -4,9 +4,13 @@ Browse photographs, uploaded videos and video links in BookStack. The gallery us
 
 **[Download the install ZIP](dist/media-gallery.zip)** · [Installation and upgrade guide](module/readme.md)
 
-## Version 0.8.0
+## Version 0.8.1
 
-Under **Settings → Gallery → Access & roles**, BookStack site administrators can check a user's saved permissions by name or ID. Expand the result to see which roles provide each grant and which grants require membership. Individual album rules still apply.
+Anyone who can manage BookStack site settings (`settings-manage`) can enable and configure Gallery with their existing login, including users with custom roles. **Publish** remains separate. Upgrading from 0.8.0 requires no database changes.
+
+**Disable Gallery** under **System & storage** hides Media and blocks browsing, direct file links, uploads, review and changes. Site admins can re-enable the gallery with its existing catalog, media and settings.
+
+Under **Settings → Gallery → Access & roles**, assign permissions to BookStack roles. A user's roles combine to determine access. Individual album rules still apply.
 
 The role grids flag the default registration role and ask for confirmation before giving it higher privileges. **Gallery manager** remains a single checkbox for albums, tags and recovery. Site administrators retain control of configuration and reports.
 
